@@ -56,6 +56,7 @@ func (m *Manager) SetServer(s BroadcastServer) {
 	m.server = s
 }
 
+
 // RestoreAccounts 在测试模式下恢复 main.db 里已有的账号，
 // 确保账号数据库里有测试数据并启动消息模拟器。
 func (m *Manager) RestoreAccounts() {

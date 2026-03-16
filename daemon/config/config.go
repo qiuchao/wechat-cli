@@ -12,6 +12,7 @@ type Config struct {
 	Daemon  DaemonConfig  `toml:"daemon"`
 	API     APIConfig     `toml:"api"`
 	Testing TestingConfig `toml:"testing"`
+	Login   LoginConfig   `toml:"login"`
 }
 
 type DaemonConfig struct {
@@ -32,6 +33,13 @@ type TestingConfig struct {
 	MessageInterval int    `toml:"message_interval"`
 }
 
+type LoginConfig struct {
+	HotLoginEnabled  bool   `toml:"hot_login_enabled"`
+	HotStorageFile   string `toml:"hot_storage_file"`
+	PushLoginEnabled bool   `toml:"push_login_enabled"`
+	DesktopMode      bool   `toml:"desktop_mode"`
+}
+
 func DefaultConfig() *Config {
 	return &Config{
 		Daemon: DaemonConfig{
@@ -48,6 +56,12 @@ func DefaultConfig() *Config {
 			AutoLogin:       true,
 			DataFile:        "daemon/testing/testdata.json",
 			MessageInterval: 30,
+		},
+		Login: LoginConfig{
+			HotLoginEnabled:  true,
+			HotStorageFile:   "~/.wechat-cli/hot_storage.json",
+			PushLoginEnabled: true,
+			DesktopMode:      false,
 		},
 	}
 }

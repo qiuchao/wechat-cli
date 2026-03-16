@@ -1,3 +1,4 @@
+use chrono::Datelike;
 use serde::Deserialize;
 use unicode_width::UnicodeWidthStr;
 
@@ -221,6 +222,8 @@ pub struct App {
     pub search_selected: usize,
     /// 搜索模式：true = 会话内，false = 全局
     pub search_in_conversation: bool,
+    /// 搜索按发送者过滤
+    pub search_sender_filter: String,
 
     /// 转发选择器：选中的会话索引
     pub forward_selected: usize,
@@ -289,6 +292,16 @@ pub struct App {
     pub show_group_members: bool,
     /// 当前会话统计信息
     pub conv_info: Option<ConvInfo>,
+    /// 免打扰设置
+    pub dnd_enabled: bool,
+    pub dnd_start: String,
+    pub dnd_end: String,
+    /// 二维码文本（Unicode 字符画），显示于登录面板
+    pub qrcode_text: Option<String>,
+    /// 当前活跃账号索引（多账号）
+    pub active_account_index: usize,
+    /// 所有已登录的账号列表 (id, nickname, status)
+    pub account_list: Vec<(String, String, String)>,
 }
 
 impl App {
@@ -319,6 +332,7 @@ impl App {
             search_results: Vec::new(),
             search_selected: 0,
             search_in_conversation: false,
+            search_sender_filter: String::new(),
             forward_selected: 0,
             forward_message: None,
             has_more_messages: false,
@@ -347,6 +361,12 @@ impl App {
             group_member_scroll: 0,
             show_group_members: false,
             conv_info: None,
+            dnd_enabled: false,
+            dnd_start: "23:00".to_string(),
+            dnd_end: "07:00".to_string(),
+            qrcode_text: None,
+            active_account_index: 0,
+            account_list: Vec::new(),
             status_message: "启动中...".to_string(),
             connected: false,
             need_load_conversations: false,
@@ -569,6 +589,7 @@ impl App {
         self.search_results.clear();
         self.search_selected = 0;
         self.search_in_conversation = in_conversation;
+        self.search_sender_filter.clear();
         self.view_mode = ViewMode::Search;
     }
 
@@ -1075,4 +1096,50 @@ pub fn format_time(s: &str) -> String {
         }
     }
     String::new()
+}
+
+/// 从 created_at 提取日期标签："今天"、"昨天"、"2025-01-15" 等
+pub fn format_date_label(s: &str) -> String {
+    if s.is_empty() {
+        return String::new();
+    }
+    let parse = |s: &str| -> Option<chrono::NaiveDate> {
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+            return Some(dt.date_naive());
+        }
+        let trimmed = s.split('.').next().unwrap_or(s);
+        if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S") {
+            return Some(dt.date());
+        }
+        if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S") {
+            return Some(dt.date());
+        }
+        None
+    };
+    let Some(date) = parse(s) else {
+        return String::new();
+    };
+    let today = chrono::Local::now().date_naive();
+    if date == today {
+        "今天".to_string()
+    } else if date == today - chrono::Duration::days(1) {
+        "昨天".to_string()
+    } else if date.year() == today.year() {
+        date.format("%m月%d日").to_string()
+    } else {
+        date.format("%Y-%m-%d").to_string()
+    }
+}
+
+pub fn is_in_dnd(dnd_enabled: bool, dnd_start: &str, dnd_end: &str) -> bool {
+    if !dnd_enabled {
+        return false;
+    }
+    let now = chrono::Local::now().format("%H:%M").to_string();
+    let now_s = now.as_str();
+    if dnd_start <= dnd_end {
+        now_s >= dnd_start && now_s < dnd_end
+    } else {
+        now_s >= dnd_start || now_s < dnd_end
+    }
 }

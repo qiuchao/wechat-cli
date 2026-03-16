@@ -87,6 +87,14 @@ func (h *Handler) HandleRequest(client *Client, req *Request) *Response {
 		return h.handleConversationInfo(req)
 	case "contact.group_members_full":
 		return h.handleGroupMembersFull(req)
+	case "dnd.get":
+		return h.handleDndGet(req)
+	case "dnd.set":
+		return h.handleDndSet(req)
+	case "login.config":
+		return h.handleLoginConfig(req)
+	case "account.switch":
+		return h.handleAccountSwitch(req)
 	default:
 		return NewErrorResponse(req.ID, -32601, fmt.Sprintf("Method not found: %s", req.Method))
 	}
@@ -363,6 +371,7 @@ func (h *Handler) handleMessageSearch(req *Request) *Response {
 		AccountID      string `json:"account_id"`
 		ConversationID string `json:"conversation_id"`
 		Query          string `json:"query"`
+		SenderID       string `json:"sender_id"`
 		Limit          int    `json:"limit"`
 	}
 	if err := json.Unmarshal(req.Params, &params); err != nil {
@@ -383,27 +392,44 @@ func (h *Handler) handleMessageSearch(req *Request) *Response {
 	var rows interface{ Next() bool; Scan(...interface{}) error; Close() error }
 	var queryErr error
 
+	// 构建 WHERE 子句
+	senderFilter := ""
+	senderArgs := []interface{}{params.Query}
+	if params.SenderID != "" {
+		senderFilter = " AND m.sender_id = ?"
+		senderArgs = append(senderArgs, params.SenderID)
+	}
+
 	if params.ConversationID != "" {
-		r, e := accDB.Query(
+		senderArgs = append([]interface{}{params.Query, params.ConversationID}, senderArgs[1:]...)
+		q := fmt.Sprintf(
 			`SELECT m.id, m.conversation_id, m.sender_id, m.sender_name, m.msg_type,
 			        COALESCE(m.content,''), m.is_from_self, m.is_revoked, m.created_at
 			 FROM messages_fts f
 			 JOIN messages m ON m.id = f.rowid
-			 WHERE f.content MATCH ? AND m.conversation_id = ?
-			 ORDER BY m.id DESC LIMIT ?`,
-			params.Query, params.ConversationID, params.Limit,
-		)
+			 WHERE f.content MATCH ? AND m.conversation_id = ?%s
+			 ORDER BY m.id DESC LIMIT ?`, senderFilter)
+		args := []interface{}{params.Query, params.ConversationID}
+		if params.SenderID != "" {
+			args = append(args, params.SenderID)
+		}
+		args = append(args, params.Limit)
+		r, e := accDB.Query(q, args...)
 		rows, queryErr = r, e
 	} else {
-		r, e := accDB.Query(
+		q := fmt.Sprintf(
 			`SELECT m.id, m.conversation_id, m.sender_id, m.sender_name, m.msg_type,
 			        COALESCE(m.content,''), m.is_from_self, m.is_revoked, m.created_at
 			 FROM messages_fts f
 			 JOIN messages m ON m.id = f.rowid
-			 WHERE f.content MATCH ?
-			 ORDER BY m.id DESC LIMIT ?`,
-			params.Query, params.Limit,
-		)
+			 WHERE f.content MATCH ?%s
+			 ORDER BY m.id DESC LIMIT ?`, senderFilter)
+		args := []interface{}{params.Query}
+		if params.SenderID != "" {
+			args = append(args, params.SenderID)
+		}
+		args = append(args, params.Limit)
+		r, e := accDB.Query(q, args...)
 		rows, queryErr = r, e
 	}
 	if queryErr != nil {
@@ -1280,5 +1306,87 @@ func (h *Handler) handleGroupMembersFull(req *Request) *Response {
 	return NewResponse(req.ID, map[string]interface{}{
 		"members": members,
 		"count":   len(members),
+	})
+}
+
+// ─── 免打扰 ───────────────────────────────────────────────────────────────────
+
+func (h *Handler) handleDndGet(req *Request) *Response {
+	var params struct {
+		AccountID string `json:"account_id"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return NewErrorResponse(req.ID, -32602, "Invalid params: "+err.Error())
+	}
+	accDB, err := h.db.AccountDB(params.AccountID)
+	if err != nil {
+		return NewErrorResponse(req.ID, -32000, "Database error: "+err.Error())
+	}
+	var enabled int
+	var startTime, endTime string
+	_ = accDB.QueryRow(`SELECT enabled, start_time, end_time FROM dnd_settings WHERE id = 1`).Scan(&enabled, &startTime, &endTime)
+	return NewResponse(req.ID, map[string]interface{}{
+		"enabled":    enabled == 1,
+		"start_time": startTime,
+		"end_time":   endTime,
+	})
+}
+
+func (h *Handler) handleDndSet(req *Request) *Response {
+	var params struct {
+		AccountID string `json:"account_id"`
+		Enabled   *bool  `json:"enabled"`
+		StartTime string `json:"start_time"`
+		EndTime   string `json:"end_time"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return NewErrorResponse(req.ID, -32602, "Invalid params: "+err.Error())
+	}
+	accDB, err := h.db.AccountDB(params.AccountID)
+	if err != nil {
+		return NewErrorResponse(req.ID, -32000, "Database error: "+err.Error())
+	}
+	if params.Enabled != nil {
+		val := 0
+		if *params.Enabled {
+			val = 1
+		}
+		_, _ = accDB.Exec(`UPDATE dnd_settings SET enabled = ? WHERE id = 1`, val)
+	}
+	if params.StartTime != "" {
+		_, _ = accDB.Exec(`UPDATE dnd_settings SET start_time = ? WHERE id = 1`, params.StartTime)
+	}
+	if params.EndTime != "" {
+		_, _ = accDB.Exec(`UPDATE dnd_settings SET end_time = ? WHERE id = 1`, params.EndTime)
+	}
+	return NewResponse(req.ID, map[string]interface{}{"ok": true})
+}
+
+// ─── 登录配置 ─────────────────────────────────────────────────────────────────
+
+func (h *Handler) handleLoginConfig(req *Request) *Response {
+	return NewResponse(req.ID, map[string]interface{}{
+		"hot_login_enabled":  h.cfg.Login.HotLoginEnabled,
+		"hot_storage_file":   h.cfg.Login.HotStorageFile,
+		"push_login_enabled": h.cfg.Login.PushLoginEnabled,
+		"desktop_mode":       h.cfg.Login.DesktopMode,
+	})
+}
+
+func (h *Handler) handleAccountSwitch(req *Request) *Response {
+	var params struct {
+		AccountID string `json:"account_id"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return NewErrorResponse(req.ID, -32602, "Invalid params: "+err.Error())
+	}
+	acc, ok := h.accountMgr.GetAccount(params.AccountID)
+	if !ok {
+		return NewErrorResponse(req.ID, -32000, "Account not found: "+params.AccountID)
+	}
+	return NewResponse(req.ID, map[string]interface{}{
+		"account_id": acc.ID,
+		"nickname":   acc.Nickname,
+		"status":     acc.Status,
 	})
 }

@@ -64,6 +64,11 @@ pub fn render(frame: &mut Frame, app: &App, theme: &Theme) {
     if app.show_help {
         render_help(frame, area, theme);
     }
+
+    // 二维码登录弹窗
+    if app.qrcode_text.is_some() {
+        render_qrcode_overlay(frame, area, app, theme);
+    }
 }
 
 fn render_title_bar(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
@@ -129,6 +134,14 @@ fn render_title_bar(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
             format!("  F2 好友  F3 请求  /theme {}", theme.kind.name().to_lowercase()),
             Style::default().fg(theme.dim),
         ),
+        if app.dnd_enabled {
+            Span::styled(
+                format!("  🌙 DND {}-{}", app.dnd_start, app.dnd_end),
+                Style::default().fg(Color::Rgb(243, 139, 168)),
+            )
+        } else {
+            Span::styled("", Style::default())
+        },
     ]);
 
     frame.render_widget(
@@ -161,12 +174,14 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
             "j/k 选消息 │ Enter 菜单 │ o 打开 │ r 重试 │ G 群成员 │ I 统计 │ Esc 取消选中",
         (ViewMode::Chat, InputMode::Normal, FocusPane::MessageList, MessageAction::Menu(_)) =>
             "j/k 移动 │ Enter 确认 │ Esc 关闭菜单",
+        (ViewMode::Chat, InputMode::Normal, FocusPane::MessageList, _) if !app.highlight_query.is_empty() =>
+            "n/N 搜索跳转 │ j/k 选消息 │ i 输入 │ G 群成员 │ I 统计 │ Esc 返回",
         (ViewMode::Chat, InputMode::Normal, FocusPane::MessageList, _) =>
             "Tab 切换 │ j/k 选消息 │ i 输入 │ G 群成员 │ I 统计 │ o 打开 │ Esc 返回",
         (ViewMode::Chat, InputMode::Editing, _, _) =>
             "Enter 发送 │ Shift+Enter 换行 │ @ 提及 │ Ctrl+I 图片 │ Ctrl+A 文件 │ Esc 取消",
         (ViewMode::Search, _, _, _) =>
-            "输入搜索词 │ j/k 选结果 │ Enter 跳转 │ Esc 关闭",
+            "输入搜索词 │ j/k 选结果 │ Enter 跳转 │ Ctrl+S 切换发送者过滤 │ Esc 关闭",
         (ViewMode::ForwardPicker, _, _, _) =>
             "j/k 选会话 │ Enter 确认转发 │ Esc 取消",
         _ => "",
@@ -198,8 +213,13 @@ fn render_search_overlay(frame: &mut Frame, area: Rect, app: &App, theme: &Theme
 
     // 搜索输入框
     let scope = if app.search_in_conversation { "会话内" } else { "全局" };
+    let sender_hint = match app.search_sender_filter.as_str() {
+        "self" => " 只看自己",
+        "others" => " 只看对方",
+        _ => "",
+    };
     let input_block = Block::default()
-        .title(format!(" 搜索 ({}) ", scope))
+        .title(format!(" 搜索 ({}){} │ Ctrl+S 切换过滤 ", scope, sender_hint))
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.title))
         .style(Style::default().bg(theme.bg));
@@ -441,6 +461,8 @@ fn render_help(frame: &mut Frame, area: Rect, theme: &Theme) {
         Line::from("  o            打开图片/视频/文件"),
         Line::from("  p            播放语音消息"),
         Line::from("  r            重试失败消息"),
+        Line::from("  n            搜索高亮后跳转下一个"),
+        Line::from("  N            搜索高亮后跳转上一个"),
         Line::from("  G            查看群成员列表（群聊）"),
         Line::from("  I            查看会话统计信息"),
         Line::from(""),
@@ -463,6 +485,11 @@ fn render_help(frame: &mut Frame, area: Rect, theme: &Theme) {
         Line::from("  /autoreply list         自动回复规则列表"),
         Line::from("  /autoreply add <词> <回> 添加规则"),
         Line::from("  /autoreply del <id>     删除规则"),
+        Line::from("  /dnd [on|off|HH:MM-HH:MM] 免打扰设置"),
+        Line::from("  /account list           查看账号列表"),
+        Line::from("  /account add [name]     添加新账号"),
+        Line::from("  /account switch <id>    切换账号"),
+        Line::from("  Ctrl+1~5               快速切换账号"),
         Line::from("  /logout                 登出"),
         Line::from("  /help                   显示帮助"),
         Line::from(""),
@@ -484,6 +511,59 @@ fn render_help(frame: &mut Frame, area: Rect, theme: &Theme) {
     let popup = centered_rect(55, 85, area);
     frame.render_widget(Clear, popup);
     frame.render_widget(paragraph, popup);
+}
+
+fn render_qrcode_overlay(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    let Some(ref qr_text) = app.qrcode_text else {
+        return;
+    };
+    let qr_lines: Vec<&str> = qr_text.lines().collect();
+    let qr_w = qr_lines.first().map(|l| l.chars().count()).unwrap_or(0) as u16 + 4;
+    let qr_h = qr_lines.len() as u16 + 5;
+
+    let pop_w = qr_w.min(area.width.saturating_sub(4));
+    let pop_h = qr_h.min(area.height.saturating_sub(2));
+    let pop_x = area.x + (area.width.saturating_sub(pop_w)) / 2;
+    let pop_y = area.y + (area.height.saturating_sub(pop_h)) / 2;
+    let pop_area = Rect::new(pop_x, pop_y, pop_w, pop_h);
+
+    frame.render_widget(Clear, pop_area);
+
+    let block = Block::default()
+        .title(" 扫描二维码登录 ")
+        .title_alignment(Alignment::Center)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.title))
+        .style(Style::default().bg(Color::White).fg(Color::Black));
+
+    let inner = block.inner(pop_area);
+    frame.render_widget(block, pop_area);
+
+    let mut content_lines: Vec<Line> = qr_lines
+        .iter()
+        .map(|l| {
+            Line::from(Span::styled(
+                format!(" {} ", l),
+                Style::default().fg(Color::Black).bg(Color::White),
+            ))
+        })
+        .collect();
+
+    content_lines.push(Line::from(""));
+    content_lines.push(Line::from(Span::styled(
+        "请使用微信扫码登录",
+        Style::default()
+            .fg(Color::DarkGray)
+            .bg(Color::White)
+            .add_modifier(Modifier::BOLD),
+    )));
+
+    frame.render_widget(
+        Paragraph::new(content_lines)
+            .alignment(Alignment::Center)
+            .style(Style::default().bg(Color::White)),
+        inner,
+    );
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {

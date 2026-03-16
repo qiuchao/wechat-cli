@@ -117,6 +117,14 @@ func InitAccountDB(db *sql.DB) error {
 		enabled INTEGER DEFAULT 1,
 		created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 	);
+
+	CREATE TABLE IF NOT EXISTS dnd_settings (
+		id INTEGER PRIMARY KEY CHECK (id = 1),
+		enabled INTEGER DEFAULT 0,
+		start_time TEXT DEFAULT '23:00',
+		end_time TEXT DEFAULT '07:00'
+	);
+	INSERT OR IGNORE INTO dnd_settings (id) VALUES (1);
 	`
 	if _, err := db.Exec(schema); err != nil {
 		return err

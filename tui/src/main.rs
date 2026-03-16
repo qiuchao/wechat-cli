@@ -8,6 +8,7 @@ mod ui;
 use app::{
     App, AutoReplyRule, Contact, ContactFocus, Conversation, ConvInfo, FocusPane, FriendRequest,
     GroupMember, InputMode, MentionState, Message, MessageAction, SendStatus, ViewMode,
+    is_in_dnd,
 };
 use std::fs;
 use config::TuiConfig;
@@ -365,6 +366,21 @@ async fn handle_key(
         _ => {}
     }
 
+    // Ctrl+数字：切换账号
+    if modifiers.contains(KeyModifiers::CONTROL) {
+        if let KeyCode::Char(c @ '1'..='5') = code {
+            let idx = (c as u8 - b'1') as usize;
+            if idx < app.account_list.len() {
+                let (aid, nickname, _) = app.account_list[idx].clone();
+                app.account_id = Some(aid);
+                app.active_account_index = idx;
+                app.need_load_conversations = true;
+                app.status_message = format!("已切换到账号: {}", nickname);
+            }
+            return;
+        }
+    }
+
     // 命令模式
     if app.input_mode == InputMode::Command {
         handle_key_command(app, code, conn).await;
@@ -654,6 +670,13 @@ async fn handle_key_msg_list(
         }
         KeyCode::PageDown => app.scroll_messages_down(),
         KeyCode::Enter if app.selected_message.is_some() => app.open_message_menu(),
+        // n/N：搜索高亮后在消息间跳转
+        KeyCode::Char('n') if !app.highlight_query.is_empty() => {
+            search_next_in_messages(app, true);
+        }
+        KeyCode::Char('N') if !app.highlight_query.is_empty() => {
+            search_next_in_messages(app, false);
+        }
         // G：显示群成员列表
         KeyCode::Char('G') => load_group_members_full(app, conn).await,
         // I：显示会话统计信息
@@ -801,17 +824,31 @@ async fn handle_key_command(
 async fn handle_key_search(
     app: &mut App,
     code: KeyCode,
-    _modifiers: KeyModifiers,
+    modifiers: KeyModifiers,
     conn: Option<&DaemonConnection>,
 ) {
     match code {
         KeyCode::Esc => app.close_search(),
         KeyCode::Enter if !app.search_query.is_empty() => {
-            // 跳转到搜索结果里选中的消息所在会话
             jump_to_search_result(app, conn).await;
         }
         KeyCode::Backspace => {
             app.search_query.pop();
+            do_search(app, conn).await;
+        }
+        // Ctrl+S: 切换发送者过滤（输入发送者名字）
+        KeyCode::Char('s') if modifiers.contains(KeyModifiers::CONTROL) => {
+            if app.search_sender_filter.is_empty() {
+                app.search_sender_filter = "self".to_string();
+                app.status_message = "过滤: 只看自己发的".to_string();
+            } else if app.search_sender_filter == "self" {
+                app.search_sender_filter = "others".to_string();
+                app.status_message = "过滤: 只看对方发的".to_string();
+            } else {
+                app.search_sender_filter.clear();
+                app.status_message = "过滤: 全部".to_string();
+            }
+            do_search(app, conn).await;
         }
         KeyCode::Up | KeyCode::Char('k') => app.search_up(),
         KeyCode::Down | KeyCode::Char('j') => app.search_down(),
@@ -1007,6 +1044,14 @@ async fn execute_command(
                 }
             }
         }
+        // /account [list|add|switch <id>]
+        "account" | "acc" => {
+            handle_account_command(app, arg, conn).await;
+        }
+        // /dnd [on|off|22:00-07:00]
+        "dnd" => {
+            handle_dnd_command(app, arg, conn).await;
+        }
         // /info：显示当前会话统计
         "info" | "i" => {
             load_conv_info(app, conn).await;
@@ -1194,30 +1239,43 @@ async fn do_search(app: &mut App, conn: Option<&DaemonConnection>) {
     let (Some(c), Some(aid)) = (conn, app.account_id.as_deref()) else {
         return;
     };
-    if app.search_query.len() < 1 {
+    if app.search_query.is_empty() {
         app.search_results.clear();
         return;
     }
 
-    let params = if app.search_in_conversation {
+    let sender_id = match app.search_sender_filter.as_str() {
+        "self" => "mock_self",
+        "others" => "",
+        _ => "",
+    };
+
+    let mut params = if app.search_in_conversation {
         if let Some(ref cid) = app.current_conversation_id {
             json!({
                 "account_id": aid,
                 "conversation_id": cid,
                 "query": app.search_query,
-                "limit": 50,
+                "limit": 100,
             })
         } else {
-            json!({"account_id": aid, "query": app.search_query, "limit": 50})
+            json!({"account_id": aid, "query": app.search_query, "limit": 100})
         }
     } else {
-        json!({"account_id": aid, "query": app.search_query, "limit": 50})
+        json!({"account_id": aid, "query": app.search_query, "limit": 100})
     };
+
+    if !sender_id.is_empty() {
+        params["sender_id"] = json!(sender_id);
+    }
 
     match c.send_request("message.search", params).await {
         Ok(result) => {
             if let Some(msgs) = result.get("messages") {
-                if let Ok(list) = serde_json::from_value::<Vec<Message>>(msgs.clone()) {
+                if let Ok(mut list) = serde_json::from_value::<Vec<Message>>(msgs.clone()) {
+                    if app.search_sender_filter == "others" {
+                        list.retain(|m| !m.is_from_self);
+                    }
                     app.search_results = list;
                     app.search_selected = 0;
                 }
@@ -1762,6 +1820,36 @@ async fn do_delete_auto_reply(app: &mut App, id: i64, conn: Option<&DaemonConnec
 }
 
 /// 打开媒体文件（图片/视频/文件）
+fn search_next_in_messages(app: &mut App, forward: bool) {
+    if app.messages.is_empty() || app.highlight_query.is_empty() {
+        return;
+    }
+    let query = app.highlight_query.to_lowercase();
+    let current = app.selected_message.unwrap_or(0);
+    let len = app.messages.len();
+
+    if forward {
+        for offset in 1..len {
+            let idx = (current + offset) % len;
+            if app.messages[idx].content.to_lowercase().contains(&query) {
+                app.selected_message = Some(idx);
+                app.status_message = format!("n: 跳转到 #{}", idx + 1);
+                return;
+            }
+        }
+    } else {
+        for offset in 1..len {
+            let idx = (current + len - offset) % len;
+            if app.messages[idx].content.to_lowercase().contains(&query) {
+                app.selected_message = Some(idx);
+                app.status_message = format!("N: 跳转到 #{}", idx + 1);
+                return;
+            }
+        }
+    }
+    app.status_message = "没有更多匹配".to_string();
+}
+
 fn open_media(app: &mut App) {
     let Some(idx) = app.selected_message else {
         app.status_message = "请先选中一条消息（j/k 选择）".to_string();
@@ -1903,6 +1991,38 @@ async fn send_message(app: &mut App, conn: Option<&DaemonConnection>, content: &
 }
 
 /// 发送桌面通知（macOS / Linux）
+/// 从 URL 生成 QR 码的 Unicode 字符画（使用半高块字符 ▀▄█ 实现紧凑渲染）
+fn generate_qrcode_text(url: &str) -> Option<String> {
+    use qrcode::QrCode;
+    let code = QrCode::new(url.as_bytes()).ok()?;
+    let modules = code.to_colors();
+    let width = code.width();
+    let mut result = String::new();
+
+    // 每两行一组，使用半高块字符
+    let rows: Vec<&[qrcode::Color]> = modules.chunks(width).collect();
+    let mut y = 0;
+    while y < rows.len() {
+        for x in 0..width {
+            let top = rows[y][x];
+            let bottom = if y + 1 < rows.len() {
+                rows[y + 1][x]
+            } else {
+                qrcode::Color::Light
+            };
+            match (top, bottom) {
+                (qrcode::Color::Dark, qrcode::Color::Dark) => result.push('█'),
+                (qrcode::Color::Dark, qrcode::Color::Light) => result.push('▀'),
+                (qrcode::Color::Light, qrcode::Color::Dark) => result.push('▄'),
+                (qrcode::Color::Light, qrcode::Color::Light) => result.push(' '),
+            }
+        }
+        result.push('\n');
+        y += 2;
+    }
+    Some(result)
+}
+
 fn send_desktop_notification(title: &str, body: &str) {
     #[cfg(target_os = "macos")]
     {
@@ -1939,7 +2059,8 @@ fn handle_daemon_event(app: &mut App, method: &str, params: serde_json::Value) {
                             .find(|c| c.id == msg.conversation_id)
                             .map(|c| c.is_muted)
                             .unwrap_or(false);
-                        if !is_current && !is_muted {
+                        let in_dnd = is_in_dnd(app.dnd_enabled, &app.dnd_start, &app.dnd_end);
+                        if !is_current && !is_muted && !in_dnd {
                             let conv_name = app
                                 .conversations
                                 .iter()
@@ -1965,6 +2086,7 @@ fn handle_daemon_event(app: &mut App, method: &str, params: serde_json::Value) {
             if let Some(status) = params.get("status").and_then(|v| v.as_str()) {
                 app.account_status = status.to_string();
                 if status == "online" {
+                    app.qrcode_text = None;
                     app.status_message = "已登录".to_string();
                     app.need_load_conversations = true;
                 }
@@ -1998,8 +2120,12 @@ fn handle_daemon_event(app: &mut App, method: &str, params: serde_json::Value) {
         }
         "event.login_qrcode" => {
             if let Some(url) = params.get("qrcode_url").and_then(|v| v.as_str()) {
-                app.status_message = format!("请扫描二维码: {}", url);
+                app.qrcode_text = generate_qrcode_text(url);
+                app.status_message = format!("请扫描二维码登录: {}", url);
             }
+        }
+        "event.account_login_success" | "event.qrcode_scanned" => {
+            app.qrcode_text = None;
         }
         "_disconnected" => {
             app.connected = false;
@@ -2011,6 +2137,131 @@ fn handle_daemon_event(app: &mut App, method: &str, params: serde_json::Value) {
 }
 
 // ─── 会话统计 ──────────────────────────────────────────────────────────────────
+
+async fn handle_account_command(app: &mut App, arg: &str, conn: Option<&DaemonConnection>) {
+    let Some(c) = conn else {
+        app.status_message = "未连接".to_string();
+        return;
+    };
+    let sub_parts: Vec<&str> = arg.splitn(2, ' ').collect();
+    match sub_parts.first().copied().unwrap_or("list") {
+        "list" | "" => {
+            match c.send_request("account.list", json!({})).await {
+                Ok(result) => {
+                    if let Some(accounts) = result.get("accounts").and_then(|v| v.as_array()) {
+                        app.account_list = accounts
+                            .iter()
+                            .filter_map(|a| {
+                                let id = a["id"].as_str()?.to_string();
+                                let nickname = a["nickname"].as_str().unwrap_or("").to_string();
+                                let status = a["status"].as_str().unwrap_or("offline").to_string();
+                                Some((id, nickname, status))
+                            })
+                            .collect();
+                        let list_str: Vec<String> = app
+                            .account_list
+                            .iter()
+                            .enumerate()
+                            .map(|(i, (id, nick, status))| {
+                                let current = if Some(id.as_str()) == app.account_id.as_deref() { "→" } else { " " };
+                                format!("{}Ctrl+{} {} ({}) [{}]", current, i + 1, nick, id, status)
+                            })
+                            .collect();
+                        app.status_message = if list_str.is_empty() {
+                            "暂无账号".to_string()
+                        } else {
+                            format!("账号: {}", list_str.join(" │ "))
+                        };
+                    }
+                }
+                Err(e) => {
+                    app.status_message = format!("获取账号列表失败: {}", e);
+                }
+            }
+        }
+        "add" | "login" => {
+            let name = sub_parts.get(1).copied().unwrap_or("default");
+            match c
+                .send_request("account.login", json!({"name": name}))
+                .await
+            {
+                Ok(result) => {
+                    if let Some(aid) = result.get("account_id").and_then(|v| v.as_str()) {
+                        app.status_message = format!("新账号登录中: {}", aid);
+                    }
+                }
+                Err(e) => {
+                    app.status_message = format!("登录失败: {}", e);
+                }
+            }
+        }
+        "switch" => {
+            if let Some(aid) = sub_parts.get(1) {
+                if let Some(pos) = app.account_list.iter().position(|a| a.0 == *aid) {
+                    let (id, nickname, _) = app.account_list[pos].clone();
+                    app.account_id = Some(id);
+                    app.active_account_index = pos;
+                    app.need_load_conversations = true;
+                    app.status_message = format!("已切换到: {}", nickname);
+                } else {
+                    app.status_message = format!("未找到账号: {}", aid);
+                }
+            } else {
+                app.status_message = "用法: /account switch <account_id>".to_string();
+            }
+        }
+        _ => {
+            app.status_message = "用法: /account [list|add|switch <id>]".to_string();
+        }
+    }
+}
+
+async fn handle_dnd_command(app: &mut App, arg: &str, conn: Option<&DaemonConnection>) {
+    let (Some(c), Some(aid)) = (conn, app.account_id.as_deref()) else {
+        app.status_message = "未连接".to_string();
+        return;
+    };
+    match arg {
+        "on" | "1" => {
+            app.dnd_enabled = true;
+            let _ = c.send_request("dnd.set", json!({"account_id": aid, "enabled": true})).await;
+            app.status_message = format!("免打扰已开启（{}-{}）", app.dnd_start, app.dnd_end);
+        }
+        "off" | "0" => {
+            app.dnd_enabled = false;
+            let _ = c.send_request("dnd.set", json!({"account_id": aid, "enabled": false})).await;
+            app.status_message = "免打扰已关闭".to_string();
+        }
+        "" | "status" => {
+            if let Ok(result) = c.send_request("dnd.get", json!({"account_id": aid})).await {
+                app.dnd_enabled = result["enabled"].as_bool().unwrap_or(false);
+                app.dnd_start = result["start_time"].as_str().unwrap_or("23:00").to_string();
+                app.dnd_end = result["end_time"].as_str().unwrap_or("07:00").to_string();
+                let status = if app.dnd_enabled { "开启" } else { "关闭" };
+                app.status_message = format!("免打扰: {} （{}-{}）", status, app.dnd_start, app.dnd_end);
+            }
+        }
+        _ => {
+            // 尝试解析时间范围，如 "22:00-07:00"
+            if let Some((start, end)) = arg.split_once('-') {
+                let start = start.trim();
+                let end = end.trim();
+                app.dnd_start = start.to_string();
+                app.dnd_end = end.to_string();
+                app.dnd_enabled = true;
+                let _ = c.send_request("dnd.set", json!({
+                    "account_id": aid,
+                    "enabled": true,
+                    "start_time": start,
+                    "end_time": end,
+                })).await;
+                app.status_message = format!("免打扰已设置: {}-{}", start, end);
+            } else {
+                app.status_message = "用法: /dnd [on|off|HH:MM-HH:MM]".to_string();
+            }
+        }
+    }
+}
 
 async fn load_conv_info(app: &mut App, conn: Option<&DaemonConnection>) {
     let (Some(c), Some(aid), Some(cid)) = (

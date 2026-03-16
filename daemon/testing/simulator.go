@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"math/rand"
+	"regexp"
 	"strings"
 	"time"
 
@@ -211,6 +212,10 @@ func (s *MessageSimulator) checkAndAutoReply(conversationID, incomingContent str
 			hit = strings.HasPrefix(lower, p)
 		case "exact":
 			hit = lower == p
+		case "regex":
+			if re, err := regexp.Compile(r.pattern); err == nil {
+				hit = re.MatchString(incomingContent)
+			}
 		default: // keyword
 			hit = strings.Contains(lower, p)
 		}

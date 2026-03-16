@@ -1,4 +1,4 @@
-use crate::app::{format_time, App, FocusPane, InputMode, MentionState, Message, MessageAction, SendStatus, ViewMode};
+use crate::app::{format_date_label, format_time, App, FocusPane, InputMode, MentionState, Message, MessageAction, SendStatus, ViewMode};
 use crate::theme::Theme;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -146,10 +146,41 @@ fn render_messages(
         return;
     }
 
-    let mut all_lines =
-        build_message_lines(&app.messages, app.selected_message, theme, inner_width, &app.highlight_query);
+    // 虚拟滚动：大会话时只为可见区域附近的消息构建渲染行
+    let msg_count = app.messages.len();
+    let avg_lines_per_msg = 3usize;
+    let viewport_msgs = (inner_height / avg_lines_per_msg).max(10);
+    let buffer_factor = 2;
 
-    // 顶部加载更多提示
+    let (slice_start, slice_end, use_virtual) = if msg_count > viewport_msgs * buffer_factor {
+        let anchor = if app.message_scroll > 0 {
+            msg_count.saturating_sub(app.message_scroll / avg_lines_per_msg)
+        } else {
+            msg_count
+        };
+        let s = anchor.saturating_sub(viewport_msgs * buffer_factor);
+        let e = (anchor + viewport_msgs).min(msg_count);
+        (s, e, true)
+    } else {
+        (0, msg_count, false)
+    };
+
+    let selected_offset = if use_virtual {
+        app.selected_message.map(|idx| {
+            if idx >= slice_start { Some(idx - slice_start) } else { None }
+        }).flatten()
+    } else {
+        app.selected_message
+    };
+
+    let mut all_lines = build_message_lines(
+        &app.messages[slice_start..slice_end],
+        selected_offset,
+        theme,
+        inner_width,
+        &app.highlight_query,
+    );
+
     if app.has_more_messages || app.loading_more {
         let hint = if app.loading_more {
             Line::from(Span::styled(
@@ -166,7 +197,7 @@ fn render_messages(
     }
     let total = all_lines.len();
 
-    let scroll = app.message_scroll.min(total.saturating_sub(inner_height));
+    let scroll = if use_virtual { 0 } else { app.message_scroll.min(total.saturating_sub(inner_height)) };
     let end = total.saturating_sub(scroll);
     let start = end.saturating_sub(inner_height);
 
@@ -413,9 +444,25 @@ fn build_message_lines<'a>(
 ) -> Vec<Line<'a>> {
     let mut lines = Vec::new();
     let w = width as usize;
+    let mut last_date = String::new();
 
     for (idx, msg) in messages.iter().enumerate() {
         let is_selected = selected_message == Some(idx);
+
+        // 日期分割线
+        let date_label = format_date_label(&msg.created_at);
+        if !date_label.is_empty() && date_label != last_date {
+            last_date = date_label.clone();
+            let sep_text = format!("── {} ──", date_label);
+            let pad_total = w.saturating_sub(sep_text.len());
+            let pad_left = pad_total / 2;
+            let pad_right = pad_total - pad_left;
+            let full = format!("{}{}{}", " ".repeat(pad_left), sep_text, " ".repeat(pad_right));
+            lines.push(Line::from(Span::styled(
+                full,
+                Style::default().fg(Color::DarkGray).add_modifier(Modifier::ITALIC),
+            )));
+        }
 
         // 系统消息/拍一拍：居中单行展示
         if matches!(msg.msg_type.as_str(), "system" | "tickle") {
