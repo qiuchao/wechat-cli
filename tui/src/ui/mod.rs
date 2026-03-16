@@ -1,7 +1,7 @@
 mod chat;
 mod conversations;
 
-use crate::app::{App, InputMode, ViewMode};
+use crate::app::{App, FocusPane, InputMode, MessageAction, ViewMode};
 use crate::theme::Theme;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -78,10 +78,20 @@ fn render_title_bar(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
 }
 
 fn render_status_bar(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
-    let hints = match (&app.view_mode, &app.input_mode) {
-        (ViewMode::Conversations, _) => "? 帮助 │ j/k 导航 │ Enter 打开 │ q 退出",
-        (ViewMode::Chat, InputMode::Normal) => "? 帮助 │ i 输入 │ j/k 滚动 │ Esc 返回",
-        (ViewMode::Chat, InputMode::Editing) => "Enter 发送 │ Esc 取消 │ Ctrl+U 清空",
+    let hints = match (&app.view_mode, &app.input_mode, &app.focus_pane, &app.message_action) {
+        (ViewMode::Conversations, _, _, _) =>
+            "? 帮助 │ j/k 导航 │ Enter 打开 │ q 退出",
+        (ViewMode::Chat, InputMode::Normal, FocusPane::ConversationList, _) =>
+            "Tab 切换面板 │ j/k 导航 │ Enter 打开 │ Esc 返回",
+        (ViewMode::Chat, InputMode::Normal, FocusPane::MessageList, MessageAction::None)
+            if app.selected_message.is_some() =>
+            "Tab 切换面板 │ j/k 选消息 │ Enter 操作菜单 │ Esc 取消选中",
+        (ViewMode::Chat, InputMode::Normal, FocusPane::MessageList, MessageAction::Menu(_)) =>
+            "j/k 移动 │ Enter 确认 │ Esc 关闭菜单",
+        (ViewMode::Chat, InputMode::Normal, FocusPane::MessageList, _) =>
+            "Tab 切换面板 │ j/k 选消息 │ i/Enter 输入 │ Esc 返回",
+        (ViewMode::Chat, InputMode::Editing, _, _) =>
+            "Enter 发送 │ Esc 取消 │ Ctrl+U 清空",
     };
 
     let line = Line::from(vec![
@@ -103,9 +113,7 @@ fn render_help(frame: &mut Frame, area: Rect, theme: &Theme) {
     let help_text = vec![
         Line::from(Span::styled(
             "会话列表",
-            Style::default()
-                .fg(theme.title)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(theme.title).add_modifier(Modifier::BOLD),
         )),
         Line::from("  j / ↓       下一个会话"),
         Line::from("  k / ↑       上一个会话"),
@@ -113,24 +121,30 @@ fn render_help(frame: &mut Frame, area: Rect, theme: &Theme) {
         Line::from("  q / Ctrl+C  退出程序"),
         Line::from(""),
         Line::from(Span::styled(
-            "聊天界面",
-            Style::default()
-                .fg(theme.title)
-                .add_modifier(Modifier::BOLD),
+            "消息列表（Tab 切换焦点）",
+            Style::default().fg(theme.title).add_modifier(Modifier::BOLD),
         )),
-        Line::from("  i / Enter   开始输入"),
-        Line::from("  k / ↑       向上滚动消息"),
-        Line::from("  j / ↓       向下滚动消息"),
-        Line::from("  Esc / q     返回会话列表"),
+        Line::from("  Tab         切换到消息列表/会话列表"),
+        Line::from("  j / ↓       选中下一条消息"),
+        Line::from("  k / ↑       选中上一条消息"),
+        Line::from("  PageUp/Down 整页滚动"),
+        Line::from("  Enter       打开操作菜单"),
+        Line::from("  Esc         取消选中 / 返回"),
+        Line::from(""),
+        Line::from(Span::styled(
+            "操作菜单",
+            Style::default().fg(theme.title).add_modifier(Modifier::BOLD),
+        )),
+        Line::from("  引用回复    进入输入并引用选中消息"),
+        Line::from("  撤回消息    撤回自己发出的消息"),
         Line::from(""),
         Line::from(Span::styled(
             "输入模式",
-            Style::default()
-                .fg(theme.title)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(theme.title).add_modifier(Modifier::BOLD),
         )),
+        Line::from("  i / Enter   开始输入"),
         Line::from("  Enter       发送消息"),
-        Line::from("  Esc         取消输入"),
+        Line::from("  Esc         取消（清除引用）"),
         Line::from("  Ctrl+U      清空输入"),
         Line::from("  ← / →       移动光标"),
         Line::from(""),

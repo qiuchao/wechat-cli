@@ -41,6 +41,8 @@ func (h *Handler) HandleRequest(client *Client, req *Request) *Response {
 		return h.handleConversationMessages(req)
 	case "message.send_text":
 		return h.handleSendText(req, client)
+	case "message.revoke":
+		return h.handleRevokeMessage(req)
 	case "contact.list":
 		return h.handleContactList(req)
 	default:
@@ -277,6 +279,40 @@ func (h *Handler) handleSendText(req *Request, client *Client) *Response {
 	return NewResponse(req.ID, map[string]interface{}{
 		"message_id": msgID,
 	})
+}
+
+func (h *Handler) handleRevokeMessage(req *Request) *Response {
+	var params struct {
+		AccountID string `json:"account_id"`
+		MessageID int64  `json:"message_id"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return NewErrorResponse(req.ID, -32602, "Invalid params: "+err.Error())
+	}
+	if params.AccountID == "" || params.MessageID == 0 {
+		return NewErrorResponse(req.ID, -32602, "account_id and message_id are required")
+	}
+
+	accDB, err := h.db.AccountDB(params.AccountID)
+	if err != nil {
+		return NewErrorResponse(req.ID, -32000, "Database error: "+err.Error())
+	}
+
+	result, err := accDB.Exec(
+		`UPDATE messages SET is_revoked = 1, content = '' WHERE id = ? AND is_from_self = 1`,
+		params.MessageID,
+	)
+	if err != nil {
+		return NewErrorResponse(req.ID, -32000, "Revoke failed: "+err.Error())
+	}
+
+	rows, _ := result.RowsAffected()
+	if rows == 0 {
+		return NewErrorResponse(req.ID, -32000, "Message not found or not yours")
+	}
+
+	logger.Debug("Message revoked", "account", params.AccountID, "msg_id", params.MessageID)
+	return NewResponse(req.ID, map[string]interface{}{})
 }
 
 func (h *Handler) handleContactList(req *Request) *Response {

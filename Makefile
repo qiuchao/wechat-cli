@@ -21,6 +21,9 @@ clean:
 run-daemon: build-daemon
 	./bin/wechat-daemon
 
+run-daemon-test: build-daemon
+	./bin/wechat-daemon --config config.test.toml
+
 run-tui: build-tui
 	./bin/wechat-tui
 

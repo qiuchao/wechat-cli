@@ -1,4 +1,4 @@
-use crate::app::{format_time, App, Conversation};
+use crate::app::{format_time, App, Conversation, FocusPane, ViewMode};
 use crate::theme::Theme;
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Modifier, Style};
@@ -8,10 +8,14 @@ use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
 pub fn render(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    let focused = app.view_mode == ViewMode::Chat
+        && app.focus_pane == FocusPane::ConversationList;
+    let border_color = if focused { theme.title } else { theme.border };
+
     let block = Block::default()
         .title(" 会话 ")
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border))
+        .border_style(Style::default().fg(border_color))
         .style(Style::default().bg(theme.bg).fg(theme.fg));
 
     if app.conversations.is_empty() {
