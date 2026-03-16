@@ -5,7 +5,9 @@ mod event;
 mod theme;
 mod ui;
 
-use app::{App, Conversation, FocusPane, InputMode, Message, MessageAction, ViewMode};
+use app::{
+    App, Conversation, FocusPane, InputMode, Message, MessageAction, SendStatus, ViewMode,
+};
 use config::TuiConfig;
 use connection::DaemonConnection;
 use event::AppEvent;
@@ -24,13 +26,11 @@ use tokio::sync::mpsc;
 #[tokio::main]
 async fn main() {
     setup_panic_hook();
-
     if let Err(e) = run().await {
         restore_terminal();
         eprintln!("错误: {}", e);
         std::process::exit(1);
     }
-
     restore_terminal();
 }
 
@@ -82,46 +82,45 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    let conn = match DaemonConnection::connect(&config.daemon_host, config.daemon_port).await {
-        Ok((c, daemon_event_rx)) => {
-            app.connected = true;
-            app.status_message = "已连接".to_string();
+    let conn =
+        match DaemonConnection::connect(&config.daemon_host, config.daemon_port).await {
+            Ok((c, daemon_event_rx)) => {
+                app.connected = true;
+                app.status_message = "已连接".to_string();
 
-            let daemon_tx = event_tx.clone();
-            tokio::spawn(async move {
-                let mut rx = daemon_event_rx;
-                while let Some((method, params)) = rx.recv().await {
-                    if daemon_tx
-                        .send(AppEvent::DaemonEvent(method, params))
-                        .is_err()
-                    {
-                        break;
+                let daemon_tx = event_tx.clone();
+                tokio::spawn(async move {
+                    let mut rx = daemon_event_rx;
+                    while let Some((method, params)) = rx.recv().await {
+                        if daemon_tx
+                            .send(AppEvent::DaemonEvent(method, params))
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
-                }
-                let _ = daemon_tx.send(AppEvent::DaemonEvent(
-                    "_disconnected".to_string(),
-                    json!({}),
-                ));
-            });
-
-            Some(c)
-        }
-        Err(e) => {
-            app.connected = false;
-            app.status_message = format!("连接失败: {}", e);
-            None
-        }
-    };
+                    let _ = daemon_tx.send(AppEvent::DaemonEvent(
+                        "_disconnected".to_string(),
+                        json!({}),
+                    ));
+                });
+                Some(c)
+            }
+            Err(e) => {
+                app.connected = false;
+                app.status_message = format!("连接失败: {}", e);
+                None
+            }
+        };
 
     if let Some(ref c) = conn {
-        if c.send_request("ping", json!({})).await.is_ok() {
-            app.status_message = "已连接到daemon".to_string();
-        }
+        let _ = c.send_request("ping", json!({})).await;
 
         if let Ok(result) = c.send_request("account.list", json!({})).await {
             if let Some(accounts) = result.get("accounts").and_then(|v| v.as_array()) {
                 if let Some(acc) = accounts.first() {
-                    app.account_id = acc.get("id").and_then(|v| v.as_str()).map(String::from);
+                    app.account_id =
+                        acc.get("id").and_then(|v| v.as_str()).map(String::from);
                     app.account_status = acc
                         .get("status")
                         .and_then(|v| v.as_str())
@@ -149,13 +148,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        if let Some(ref aid) = app.account_id {
+        if let Some(ref aid) = app.account_id.clone() {
             if let Ok(result) = c
                 .send_request("conversation.list", json!({"account_id": aid}))
                 .await
             {
                 if let Some(convs) = result.get("conversations") {
-                    if let Ok(list) = serde_json::from_value::<Vec<Conversation>>(convs.clone()) {
+                    if let Ok(list) =
+                        serde_json::from_value::<Vec<Conversation>>(convs.clone())
+                    {
                         app.conversations = list;
                         app.sort_conversations();
                     }
@@ -196,14 +197,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 if app.need_load_conversations {
                     app.need_load_conversations = false;
                     if let Some(ref c) = conn {
-                        if let Some(ref aid) = app.account_id {
+                        if let Some(ref aid) = app.account_id.clone() {
                             if let Ok(result) = c
-                                .send_request("conversation.list", json!({"account_id": aid}))
+                                .send_request(
+                                    "conversation.list",
+                                    json!({"account_id": aid}),
+                                )
                                 .await
                             {
                                 if let Some(convs) = result.get("conversations") {
-                                    if let Ok(list) = serde_json::from_value::<Vec<Conversation>>(
-                                        convs.clone(),
+                                    if let Ok(list) = serde_json::from_value::<
+                                        Vec<Conversation>,
+                                    >(
+                                        convs.clone()
                                     ) {
                                         app.conversations = list;
                                         app.sort_conversations();
@@ -225,13 +231,33 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+// ─── 键盘处理主入口 ────────────────────────────────────────────────────────────
+
 async fn handle_key(
     app: &mut App,
     code: KeyCode,
     modifiers: KeyModifiers,
     conn: Option<&DaemonConnection>,
 ) {
-    // Tab / Shift+Tab：在 Chat 模式下切换面板焦点
+    match &app.view_mode {
+        ViewMode::Search => {
+            handle_key_search(app, code, modifiers, conn).await;
+            return;
+        }
+        ViewMode::ForwardPicker => {
+            handle_key_forward(app, code, conn).await;
+            return;
+        }
+        _ => {}
+    }
+
+    // 命令模式
+    if app.input_mode == InputMode::Command {
+        handle_key_command(app, code, conn).await;
+        return;
+    }
+
+    // Tab / Shift+Tab 切换面板
     if app.view_mode == ViewMode::Chat && app.input_mode == InputMode::Normal {
         if code == KeyCode::Tab {
             app.cycle_focus_forward();
@@ -243,89 +269,257 @@ async fn handle_key(
         }
     }
 
-    match (&app.view_mode, &app.input_mode, &app.focus_pane) {
-        // ── 会话列表焦点 ──────────────────────────────────────────────────────
+    match (&app.view_mode.clone(), &app.input_mode.clone(), &app.focus_pane.clone()) {
+        // ── 会话列表 ──────────────────────────────────────────────────────────
         (ViewMode::Conversations, InputMode::Normal, _)
-        | (ViewMode::Chat, InputMode::Normal, FocusPane::ConversationList) => match code {
-            KeyCode::Char('q') if app.view_mode == ViewMode::Conversations => {
-                app.running = false
-            }
-            KeyCode::Esc if app.view_mode == ViewMode::Chat => app.close_chat(),
-            KeyCode::Char('j') | KeyCode::Down => app.move_conversation_down(),
-            KeyCode::Char('k') | KeyCode::Up => app.move_conversation_up(),
-            KeyCode::Char('?') => app.show_help = true,
-            KeyCode::Enter => {
-                app.open_conversation();
-                load_messages(app, conn).await;
-            }
-            _ => {}
-        },
+        | (ViewMode::Chat, InputMode::Normal, FocusPane::ConversationList) => {
+            handle_key_conv_list(app, code, conn).await;
+        }
 
-        // ── 消息列表焦点（普通模式，无菜单）──────────────────────────────────
+        // ── 消息列表（无菜单）────────────────────────────────────────────────
         (ViewMode::Chat, InputMode::Normal, FocusPane::MessageList)
             if app.message_action == MessageAction::None =>
         {
-            match code {
-                KeyCode::Esc | KeyCode::Char('q') => {
-                    if app.selected_message.is_some() {
-                        app.deselect_message();
-                    } else {
-                        app.close_chat();
-                    }
-                }
-                KeyCode::Char('i') | KeyCode::Enter if app.selected_message.is_none() => {
-                    app.input_mode = InputMode::Editing;
-                }
-                // 上下选消息
-                KeyCode::Char('k') | KeyCode::Up => app.move_message_up(),
-                KeyCode::Char('j') | KeyCode::Down => app.move_message_down(),
-                // 页面滚动
-                KeyCode::PageUp => app.scroll_messages_up(),
-                KeyCode::PageDown => app.scroll_messages_down(),
-                // 打开操作菜单
-                KeyCode::Enter if app.selected_message.is_some() => app.open_message_menu(),
-                KeyCode::Char('?') => app.show_help = true,
-                _ => {}
-            }
+            handle_key_msg_list(app, code, modifiers, conn).await;
         }
 
         // ── 消息操作菜单 ──────────────────────────────────────────────────────
-        (ViewMode::Chat, InputMode::Normal, FocusPane::MessageList) => match code {
-            KeyCode::Esc | KeyCode::Char('q') => app.close_menu(),
-            KeyCode::Char('k') | KeyCode::Up => app.menu_up(),
-            KeyCode::Char('j') | KeyCode::Down => app.menu_down(),
-            KeyCode::Enter => {
-                execute_menu_action(app, conn).await;
-            }
-            _ => {}
-        },
+        (ViewMode::Chat, InputMode::Normal, FocusPane::MessageList) => {
+            handle_key_menu(app, code, conn).await;
+        }
 
         // ── 输入模式 ──────────────────────────────────────────────────────────
-        (ViewMode::Chat, InputMode::Editing, _) => match code {
-            KeyCode::Esc => {
-                app.input_mode = InputMode::Normal;
-                app.cancel_reply();
-            }
-            KeyCode::Enter => {
-                let content = app.get_input_and_clear();
-                if !content.is_empty() {
-                    send_message(app, conn, &content).await;
-                }
-            }
-            KeyCode::Backspace => app.delete_char(),
-            KeyCode::Delete => app.delete_char_forward(),
-            KeyCode::Left => app.move_cursor_left(),
-            KeyCode::Right => app.move_cursor_right(),
-            KeyCode::Home => app.cursor_home(),
-            KeyCode::End => app.cursor_end(),
-            KeyCode::Char('u') if modifiers.contains(KeyModifiers::CONTROL) => app.clear_input(),
-            KeyCode::Char(c) => app.insert_char(c),
-            _ => {}
-        },
+        (ViewMode::Chat, InputMode::Editing, _) => {
+            handle_key_editing(app, code, modifiers, conn).await;
+        }
 
         _ => {}
     }
 }
+
+async fn handle_key_conv_list(
+    app: &mut App,
+    code: KeyCode,
+    conn: Option<&DaemonConnection>,
+) {
+    match code {
+        KeyCode::Char('q') if app.view_mode == ViewMode::Conversations => {
+            app.running = false;
+        }
+        KeyCode::Esc if app.view_mode == ViewMode::Chat => app.close_chat(),
+        KeyCode::Char('j') | KeyCode::Down => app.move_conversation_down(),
+        KeyCode::Char('k') | KeyCode::Up => app.move_conversation_up(),
+        KeyCode::Char('?') => app.show_help = true,
+        KeyCode::Char('/') => {
+            app.open_search(false);
+        }
+        KeyCode::Enter => {
+            save_current_draft(app, conn).await;
+            app.open_conversation();
+            load_messages(app, conn).await;
+            mark_read(app, conn).await;
+        }
+        _ => {}
+    }
+}
+
+async fn handle_key_msg_list(
+    app: &mut App,
+    code: KeyCode,
+    _modifiers: KeyModifiers,
+    conn: Option<&DaemonConnection>,
+) {
+    match code {
+        KeyCode::Esc | KeyCode::Char('q') => {
+            if app.selected_message.is_some() {
+                app.deselect_message();
+            } else {
+                save_current_draft(app, conn).await;
+                app.close_chat();
+            }
+        }
+        KeyCode::Char('i') | KeyCode::Enter if app.selected_message.is_none() => {
+            app.input_mode = InputMode::Editing;
+        }
+        KeyCode::Char('/') if app.selected_message.is_none() => {
+            app.open_search(app.current_conversation_id.is_some());
+        }
+        KeyCode::Char('k') | KeyCode::Up => app.move_message_up(),
+        KeyCode::Char('j') | KeyCode::Down => app.move_message_down(),
+        KeyCode::PageUp => app.scroll_messages_up(),
+        KeyCode::PageDown => app.scroll_messages_down(),
+        KeyCode::Enter if app.selected_message.is_some() => app.open_message_menu(),
+        KeyCode::Char('?') => app.show_help = true,
+        _ => {}
+    }
+}
+
+async fn handle_key_menu(
+    app: &mut App,
+    code: KeyCode,
+    conn: Option<&DaemonConnection>,
+) {
+    match code {
+        KeyCode::Esc | KeyCode::Char('q') => app.close_menu(),
+        KeyCode::Char('k') | KeyCode::Up => app.menu_up(),
+        KeyCode::Char('j') | KeyCode::Down => app.menu_down(),
+        KeyCode::Enter => execute_menu_action(app, conn).await,
+        _ => {}
+    }
+}
+
+async fn handle_key_editing(
+    app: &mut App,
+    code: KeyCode,
+    modifiers: KeyModifiers,
+    conn: Option<&DaemonConnection>,
+) {
+    match code {
+        KeyCode::Esc => {
+            app.input_mode = InputMode::Normal;
+            app.cancel_reply();
+        }
+        KeyCode::Enter if modifiers.contains(KeyModifiers::SHIFT) => {
+            // Shift+Enter 换行
+            app.insert_newline();
+        }
+        KeyCode::Enter => {
+            let content = app.get_input_and_clear();
+            if !content.is_empty() {
+                send_message(app, conn, &content).await;
+            }
+        }
+        KeyCode::Char('/') if app.input_is_empty() => {
+            // 空输入时 / 触发命令模式
+            app.input_mode = InputMode::Normal;
+            app.start_command();
+        }
+        KeyCode::Backspace => app.delete_char(),
+        KeyCode::Delete => app.delete_char_forward(),
+        KeyCode::Left => app.move_cursor_left(),
+        KeyCode::Right => app.move_cursor_right(),
+        KeyCode::Home => app.cursor_home(),
+        KeyCode::End => app.cursor_end(),
+        KeyCode::Char('u') if modifiers.contains(KeyModifiers::CONTROL) => {
+            app.clear_input();
+        }
+        KeyCode::Char(c) => app.insert_char(c),
+        _ => {}
+    }
+}
+
+async fn handle_key_command(
+    app: &mut App,
+    code: KeyCode,
+    conn: Option<&DaemonConnection>,
+) {
+    match code {
+        KeyCode::Esc => app.cancel_command(),
+        KeyCode::Backspace => {
+            if app.command_input.is_empty() {
+                app.cancel_command();
+            } else {
+                app.command_pop();
+            }
+        }
+        KeyCode::Enter => {
+            let cmd = app.get_command();
+            app.cancel_command();
+            execute_command(app, &cmd, conn).await;
+        }
+        KeyCode::Char(c) => app.command_push(c),
+        _ => {}
+    }
+}
+
+async fn handle_key_search(
+    app: &mut App,
+    code: KeyCode,
+    _modifiers: KeyModifiers,
+    conn: Option<&DaemonConnection>,
+) {
+    match code {
+        KeyCode::Esc => app.close_search(),
+        KeyCode::Enter if !app.search_query.is_empty() => {
+            // 跳转到搜索结果里选中的消息所在会话
+            jump_to_search_result(app, conn).await;
+        }
+        KeyCode::Backspace => {
+            app.search_query.pop();
+        }
+        KeyCode::Up | KeyCode::Char('k') => app.search_up(),
+        KeyCode::Down | KeyCode::Char('j') => app.search_down(),
+        KeyCode::Char(c) => {
+            app.search_query.push(c);
+            do_search(app, conn).await;
+        }
+        _ => {}
+    }
+}
+
+async fn handle_key_forward(
+    app: &mut App,
+    code: KeyCode,
+    conn: Option<&DaemonConnection>,
+) {
+    match code {
+        KeyCode::Esc | KeyCode::Char('q') => app.cancel_forward(),
+        KeyCode::Char('k') | KeyCode::Up => app.forward_up(),
+        KeyCode::Char('j') | KeyCode::Down => app.forward_down(),
+        KeyCode::Enter => do_forward(app, conn).await,
+        _ => {}
+    }
+}
+
+// ─── 命令执行 ──────────────────────────────────────────────────────────────────
+
+async fn execute_command(
+    app: &mut App,
+    cmd: &str,
+    conn: Option<&DaemonConnection>,
+) {
+    let parts: Vec<&str> = cmd.splitn(2, ' ').collect();
+    let name = parts[0].trim_start_matches('/');
+    let arg = parts.get(1).copied().unwrap_or("").trim();
+
+    match name {
+        "search" | "s" => {
+            if arg.is_empty() {
+                app.open_search(app.current_conversation_id.is_some());
+            } else {
+                app.search_query = arg.to_string();
+                app.search_in_conversation = app.current_conversation_id.is_some();
+                app.view_mode = ViewMode::Search;
+                do_search(app, conn).await;
+            }
+        }
+        "logout" => {
+            if let (Some(c), Some(aid)) = (conn, app.account_id.as_deref()) {
+                let _ = c
+                    .send_request("account.logout", json!({"account_id": aid}))
+                    .await;
+                app.account_status = "offline".to_string();
+                app.account_id = None;
+                app.conversations.clear();
+                app.messages.clear();
+                app.close_chat();
+                app.status_message = "已登出".to_string();
+            }
+        }
+        "help" | "h" => {
+            app.show_help = true;
+        }
+        "clear" => {
+            app.clear_input();
+            app.status_message = String::new();
+        }
+        _ => {
+            app.status_message = format!("未知命令: /{}", name);
+        }
+    }
+}
+
+// ─── 菜单执行 ──────────────────────────────────────────────────────────────────
 
 async fn execute_menu_action(app: &mut App, conn: Option<&DaemonConnection>) {
     let selection = match app.menu_selection() {
@@ -336,13 +530,169 @@ async fn execute_menu_action(app: &mut App, conn: Option<&DaemonConnection>) {
     let action = items.get(selection).copied().unwrap_or("");
 
     match action {
-        "引用回复" => {
-            app.start_reply();
-        }
-        "撤回消息" => {
-            revoke_message(app, conn).await;
-        }
+        "引用回复" => app.start_reply(),
+        "转发消息" => app.start_forward(),
+        "撤回消息" => revoke_message(app, conn).await,
         _ => {}
+    }
+}
+
+// ─── 搜索 ──────────────────────────────────────────────────────────────────────
+
+async fn do_search(app: &mut App, conn: Option<&DaemonConnection>) {
+    let (Some(c), Some(aid)) = (conn, app.account_id.as_deref()) else {
+        return;
+    };
+    if app.search_query.len() < 1 {
+        app.search_results.clear();
+        return;
+    }
+
+    let params = if app.search_in_conversation {
+        if let Some(ref cid) = app.current_conversation_id {
+            json!({
+                "account_id": aid,
+                "conversation_id": cid,
+                "query": app.search_query,
+                "limit": 50,
+            })
+        } else {
+            json!({"account_id": aid, "query": app.search_query, "limit": 50})
+        }
+    } else {
+        json!({"account_id": aid, "query": app.search_query, "limit": 50})
+    };
+
+    match c.send_request("message.search", params).await {
+        Ok(result) => {
+            if let Some(msgs) = result.get("messages") {
+                if let Ok(list) = serde_json::from_value::<Vec<Message>>(msgs.clone()) {
+                    app.search_results = list;
+                    app.search_selected = 0;
+                }
+            }
+        }
+        Err(e) => {
+            app.status_message = format!("搜索失败: {}", e);
+        }
+    }
+}
+
+async fn jump_to_search_result(app: &mut App, conn: Option<&DaemonConnection>) {
+    if let Some(msg) = app.search_results.get(app.search_selected).cloned() {
+        let cid = msg.conversation_id.clone();
+        app.close_search();
+
+        // 切换到对应会话
+        if let Some(pos) = app.conversations.iter().position(|c| c.id == cid) {
+            app.selected_conversation = pos;
+            save_current_draft(app, conn).await;
+            app.open_conversation();
+            load_messages(app, conn).await;
+            mark_read(app, conn).await;
+        }
+    }
+}
+
+// ─── 转发 ──────────────────────────────────────────────────────────────────────
+
+async fn do_forward(app: &mut App, conn: Option<&DaemonConnection>) {
+    let forward_msg = match app.forward_message.take() {
+        Some(m) => m,
+        None => return,
+    };
+    let target_conv = match app.conversations.get(app.forward_selected) {
+        Some(c) => c.id.clone(),
+        None => return,
+    };
+
+    app.view_mode = ViewMode::Chat;
+
+    if forward_msg.content.is_empty() {
+        app.status_message = "无法转发该类型消息".to_string();
+        return;
+    }
+
+    let content = format!("[转发] {}", forward_msg.content);
+    let (Some(c), Some(aid)) = (conn, app.account_id.as_deref()) else {
+        app.status_message = "未连接".to_string();
+        return;
+    };
+
+    match c
+        .send_request(
+            "message.send_text",
+            json!({
+                "account_id": aid,
+                "conversation_id": target_conv,
+                "content": content,
+            }),
+        )
+        .await
+    {
+        Ok(_) => {
+            app.status_message = format!(
+                "已转发到 {}",
+                app.conversations
+                    .get(app.forward_selected)
+                    .map(|c| c.display_name.as_str())
+                    .unwrap_or("目标会话")
+            );
+        }
+        Err(e) => {
+            app.status_message = format!("转发失败: {}", e);
+        }
+    }
+}
+
+// ─── 辅助函数 ──────────────────────────────────────────────────────────────────
+
+async fn save_current_draft(app: &mut App, conn: Option<&DaemonConnection>) {
+    let (Some(c), Some(aid), Some(cid)) = (
+        conn,
+        app.account_id.as_deref(),
+        app.current_conversation_id.as_deref(),
+    ) else {
+        return;
+    };
+    if app.input_is_empty() {
+        return;
+    }
+    let draft = app.input_lines.join("\n");
+    let _ = c
+        .send_request(
+            "conversation.save_draft",
+            json!({
+                "account_id": aid,
+                "conversation_id": cid,
+                "draft": draft,
+            }),
+        )
+        .await;
+}
+
+async fn mark_read(app: &mut App, conn: Option<&DaemonConnection>) {
+    let (Some(c), Some(aid), Some(cid)) = (
+        conn,
+        app.account_id.as_deref(),
+        app.current_conversation_id.as_deref(),
+    ) else {
+        return;
+    };
+    let _ = c
+        .send_request(
+            "conversation.mark_read",
+            json!({"account_id": aid, "conversation_id": cid}),
+        )
+        .await;
+
+    // 本地更新未读数
+    if let Some(conv) = app
+        .conversations
+        .iter_mut()
+        .find(|c| c.id == cid)
+    {
+        conv.unread_count = 0;
     }
 }
 
@@ -360,10 +710,7 @@ async fn revoke_message(app: &mut App, conn: Option<&DaemonConnection>) {
     match c
         .send_request(
             "message.revoke",
-            json!({
-                "account_id": aid,
-                "message_id": msg_id,
-            }),
+            json!({"account_id": aid, "message_id": msg_id}),
         )
         .await
     {
@@ -428,8 +775,27 @@ async fn send_message(app: &mut App, conn: Option<&DaemonConnection>, content: &
     };
     let cid_owned = cid.to_string();
     let content_owned = content.to_string();
+    let now = chrono::Local::now()
+        .format("%Y-%m-%dT%H:%M:%S%:z")
+        .to_string();
 
-    let reply_id = app.reply_to.as_ref().map(|m| m.id);
+    // 先乐观地插入本地消息，状态为 Sending
+    let temp_id = -(app.messages.len() as i64 + 1);
+    let temp_msg = Message {
+        id: temp_id,
+        conversation_id: cid_owned.clone(),
+        sender_id: "mock_self".to_string(),
+        sender_name: "我".to_string(),
+        msg_type: "text".to_string(),
+        content: content_owned.clone(),
+        is_from_self: true,
+        is_revoked: false,
+        created_at: now.clone(),
+        send_status: Some(SendStatus::Sending),
+    };
+    app.messages.push(temp_msg);
+    app.message_scroll = 0;
+    app.reply_to = None;
 
     match c
         .send_request(
@@ -447,30 +813,17 @@ async fn send_message(app: &mut App, conn: Option<&DaemonConnection>, content: &
                 .get("message_id")
                 .and_then(|v| v.as_i64())
                 .unwrap_or(0);
-            let now = chrono::Local::now()
-                .format("%Y-%m-%dT%H:%M:%S%:z")
-                .to_string();
-            let msg = Message {
-                id: msg_id,
-                conversation_id: cid_owned,
-                sender_id: "mock_self".to_string(),
-                sender_name: "我".to_string(),
-                msg_type: "text".to_string(),
-                content: content_owned,
-                is_from_self: true,
-                is_revoked: false,
-                created_at: now,
-            };
-            app.messages.push(msg);
-            app.message_scroll = 0;
-            app.reply_to = None;
-            app.status_message = String::new();
-            // 发送后清除消息选中状态
-            if reply_id.is_some() {
-                app.selected_message = None;
+            // 更新本地消息 id 和状态
+            if let Some(msg) = app.messages.iter_mut().find(|m| m.id == temp_id) {
+                msg.id = msg_id;
+                msg.send_status = Some(SendStatus::Sent);
             }
+            app.status_message = String::new();
         }
         Err(e) => {
+            if let Some(msg) = app.messages.iter_mut().find(|m| m.id == temp_id) {
+                msg.send_status = Some(SendStatus::Failed);
+            }
             app.status_message = format!("发送失败: {}", e);
         }
     }
@@ -501,7 +854,9 @@ fn handle_daemon_event(app: &mut App, method: &str, params: serde_json::Value) {
         }
         "event.conversation_updated" => {
             if let Some(conv_val) = params.get("conversation") {
-                if let Ok(conv) = serde_json::from_value::<Conversation>(conv_val.clone()) {
+                if let Ok(conv) =
+                    serde_json::from_value::<Conversation>(conv_val.clone())
+                {
                     app.handle_conversation_updated(conv);
                 }
             }

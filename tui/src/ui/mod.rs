@@ -6,7 +6,7 @@ use crate::theme::Theme;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
 use ratatui::Frame;
 
 pub fn render(frame: &mut Frame, app: &App, theme: &Theme) {
@@ -37,6 +37,18 @@ pub fn render(frame: &mut Frame, app: &App, theme: &Theme) {
     chat::render(frame, content[1], app, theme);
 
     render_status_bar(frame, outer[2], app, theme);
+
+    // 搜索、转发弹窗（最上层）
+    match &app.view_mode {
+        ViewMode::Search => render_search_overlay(frame, area, app, theme),
+        ViewMode::ForwardPicker => render_forward_overlay(frame, area, app, theme),
+        _ => {}
+    }
+
+    // 命令输入浮层
+    if app.input_mode == InputMode::Command {
+        render_command_overlay(frame, area, app, theme);
+    }
 
     if app.show_help {
         render_help(frame, area, theme);
@@ -80,18 +92,23 @@ fn render_title_bar(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
 fn render_status_bar(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     let hints = match (&app.view_mode, &app.input_mode, &app.focus_pane, &app.message_action) {
         (ViewMode::Conversations, _, _, _) =>
-            "? 帮助 │ j/k 导航 │ Enter 打开 │ q 退出",
+            "? 帮助 │ j/k 导航 │ Enter 打开 │ / 搜索 │ q 退出",
         (ViewMode::Chat, InputMode::Normal, FocusPane::ConversationList, _) =>
             "Tab 切换面板 │ j/k 导航 │ Enter 打开 │ Esc 返回",
         (ViewMode::Chat, InputMode::Normal, FocusPane::MessageList, MessageAction::None)
             if app.selected_message.is_some() =>
-            "Tab 切换面板 │ j/k 选消息 │ Enter 操作菜单 │ Esc 取消选中",
+            "Tab 切换 │ j/k 选消息 │ Enter 菜单 │ Esc 取消选中",
         (ViewMode::Chat, InputMode::Normal, FocusPane::MessageList, MessageAction::Menu(_)) =>
             "j/k 移动 │ Enter 确认 │ Esc 关闭菜单",
         (ViewMode::Chat, InputMode::Normal, FocusPane::MessageList, _) =>
-            "Tab 切换面板 │ j/k 选消息 │ i/Enter 输入 │ Esc 返回",
+            "Tab 切换 │ j/k 选消息 │ i 输入 │ / 搜索 │ Esc 返回",
         (ViewMode::Chat, InputMode::Editing, _, _) =>
-            "Enter 发送 │ Esc 取消 │ Ctrl+U 清空",
+            "Enter 发送 │ Shift+Enter 换行 │ / 命令 │ Esc 取消",
+        (ViewMode::Search, _, _, _) =>
+            "输入搜索词 │ j/k 选结果 │ Enter 跳转 │ Esc 关闭",
+        (ViewMode::ForwardPicker, _, _, _) =>
+            "j/k 选会话 │ Enter 确认转发 │ Esc 取消",
+        _ => "",
     };
 
     let line = Line::from(vec![
@@ -109,6 +126,183 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     );
 }
 
+fn render_search_overlay(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    let popup = centered_rect(70, 80, area);
+    frame.render_widget(Clear, popup);
+
+    let layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(0)])
+        .split(popup);
+
+    // 搜索输入框
+    let scope = if app.search_in_conversation { "会话内" } else { "全局" };
+    let input_block = Block::default()
+        .title(format!(" 搜索 ({}) ", scope))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.title))
+        .style(Style::default().bg(theme.bg));
+
+    let input_text = Paragraph::new(Line::from(vec![
+        Span::styled(
+            app.search_query.clone(),
+            Style::default().fg(theme.input_fg),
+        ),
+        Span::styled("█", Style::default().fg(theme.title)),
+    ]))
+    .block(input_block);
+    frame.render_widget(input_text, layout[0]);
+
+    // 搜索结果列表
+    let result_block = Block::default()
+        .title(format!(" 结果 ({}) ", app.search_results.len()))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.border))
+        .style(Style::default().bg(theme.bg));
+
+    if app.search_results.is_empty() {
+        let empty = if app.search_query.is_empty() {
+            "输入关键词开始搜索..."
+        } else {
+            "未找到相关消息"
+        };
+        frame.render_widget(
+            Paragraph::new(empty)
+                .block(result_block)
+                .style(Style::default().fg(theme.dim))
+                .alignment(Alignment::Center),
+            layout[1],
+        );
+        return;
+    }
+
+    let inner_w = layout[1].width.saturating_sub(4) as usize;
+    let items: Vec<ListItem> = app
+        .search_results
+        .iter()
+        .map(|msg| {
+            let conv_name = app
+                .conversations
+                .iter()
+                .find(|c| c.id == msg.conversation_id)
+                .map(|c| c.display_name.as_str())
+                .unwrap_or(&msg.conversation_id);
+            let sender = if msg.is_from_self {
+                "我".to_string()
+            } else {
+                msg.sender_name.clone()
+            };
+            let preview = truncate_str(&msg.content, inner_w.saturating_sub(conv_name.len() + 4));
+            let line1 = Line::from(vec![
+                Span::styled(
+                    conv_name.to_string(),
+                    Style::default().fg(theme.title).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(" · {}", sender),
+                    Style::default().fg(theme.dim),
+                ),
+            ]);
+            let line2 = Line::from(Span::styled(
+                preview,
+                Style::default().fg(theme.fg),
+            ));
+            ListItem::new(ratatui::text::Text::from(vec![line1, line2]))
+        })
+        .collect();
+
+    let list = List::new(items)
+        .block(result_block)
+        .highlight_style(Style::default().bg(theme.selected_bg))
+        .highlight_symbol("▸ ");
+
+    let mut state = ListState::default();
+    state.select(Some(app.search_selected));
+    frame.render_stateful_widget(list, layout[1], &mut state);
+}
+
+fn render_forward_overlay(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    let popup = centered_rect(50, 70, area);
+    frame.render_widget(Clear, popup);
+
+    // 预览转发内容
+    let layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(0)])
+        .split(popup);
+
+    let preview = app
+        .forward_message
+        .as_ref()
+        .map(|m| m.content.lines().next().unwrap_or("").to_string())
+        .unwrap_or_default();
+
+    let preview_block = Block::default()
+        .title(" 转发消息 ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.title))
+        .style(Style::default().bg(theme.bg));
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            truncate_str(&preview, layout[0].width.saturating_sub(4) as usize),
+            Style::default().fg(theme.dim),
+        )))
+        .block(preview_block),
+        layout[0],
+    );
+
+    // 会话选择列表
+    let conv_block = Block::default()
+        .title(" 选择目标会话 ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.border))
+        .style(Style::default().bg(theme.bg));
+
+    let items: Vec<ListItem> = app
+        .conversations
+        .iter()
+        .map(|c| {
+            ListItem::new(Line::from(Span::raw(c.display_name.clone())))
+        })
+        .collect();
+
+    let list = List::new(items)
+        .block(conv_block)
+        .highlight_style(Style::default().bg(theme.selected_bg))
+        .highlight_symbol("▸ ");
+
+    let mut state = ListState::default();
+    state.select(Some(app.forward_selected));
+    frame.render_stateful_widget(list, layout[1], &mut state);
+}
+
+fn render_command_overlay(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    let height = 3u16;
+    let width = area.width.min(60);
+    let x = (area.width.saturating_sub(width)) / 2;
+    let y = area.height.saturating_sub(height + 2);
+    let popup = Rect { x, y, width, height };
+
+    frame.render_widget(Clear, popup);
+
+    let block = Block::default()
+        .title(" 命令 ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.title))
+        .style(Style::default().bg(theme.bg));
+
+    let line = Line::from(vec![
+        Span::styled("/", Style::default().fg(theme.title).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            app.command_input.clone(),
+            Style::default().fg(theme.input_fg),
+        ),
+        Span::styled("█", Style::default().fg(theme.title)),
+    ]);
+
+    frame.render_widget(Paragraph::new(line).block(block), popup);
+}
+
 fn render_help(frame: &mut Frame, area: Rect, theme: &Theme) {
     let help_text = vec![
         Line::from(Span::styled(
@@ -117,36 +311,47 @@ fn render_help(frame: &mut Frame, area: Rect, theme: &Theme) {
         )),
         Line::from("  j / ↓       下一个会话"),
         Line::from("  k / ↑       上一个会话"),
-        Line::from("  Enter       打开会话"),
+        Line::from("  Enter       打开会话（自动保存草稿）"),
+        Line::from("  /           全局搜索消息"),
         Line::from("  q / Ctrl+C  退出程序"),
         Line::from(""),
         Line::from(Span::styled(
             "消息列表（Tab 切换焦点）",
             Style::default().fg(theme.title).add_modifier(Modifier::BOLD),
         )),
-        Line::from("  Tab         切换到消息列表/会话列表"),
-        Line::from("  j / ↓       选中下一条消息"),
-        Line::from("  k / ↑       选中上一条消息"),
-        Line::from("  PageUp/Down 整页滚动"),
+        Line::from("  Tab         切换面板焦点"),
+        Line::from("  j/k / ↑↓   选中上/下一条消息"),
+        Line::from("  PageUp/Dn   整页滚动"),
         Line::from("  Enter       打开操作菜单"),
+        Line::from("  /           会话内搜索"),
+        Line::from("  i           开始输入"),
         Line::from("  Esc         取消选中 / 返回"),
         Line::from(""),
         Line::from(Span::styled(
             "操作菜单",
             Style::default().fg(theme.title).add_modifier(Modifier::BOLD),
         )),
-        Line::from("  引用回复    进入输入并引用选中消息"),
+        Line::from("  引用回复    进入输入并引用消息"),
+        Line::from("  转发消息    弹出会话选择器转发"),
         Line::from("  撤回消息    撤回自己发出的消息"),
         Line::from(""),
         Line::from(Span::styled(
             "输入模式",
             Style::default().fg(theme.title).add_modifier(Modifier::BOLD),
         )),
-        Line::from("  i / Enter   开始输入"),
         Line::from("  Enter       发送消息"),
+        Line::from("  Shift+Enter 换行（多行输入）"),
+        Line::from("  /           空输入时进入命令模式"),
         Line::from("  Esc         取消（清除引用）"),
         Line::from("  Ctrl+U      清空输入"),
-        Line::from("  ← / →       移动光标"),
+        Line::from(""),
+        Line::from(Span::styled(
+            "命令（/ 前缀）",
+            Style::default().fg(theme.title).add_modifier(Modifier::BOLD),
+        )),
+        Line::from("  /search <词> 搜索消息"),
+        Line::from("  /logout      登出"),
+        Line::from("  /help        显示帮助"),
         Line::from(""),
         Line::from(Span::styled(
             "按任意键关闭",
@@ -163,7 +368,7 @@ fn render_help(frame: &mut Frame, area: Rect, theme: &Theme) {
 
     let paragraph = Paragraph::new(help_text).block(block);
 
-    let popup = centered_rect(50, 70, area);
+    let popup = centered_rect(55, 85, area);
     frame.render_widget(Clear, popup);
     frame.render_widget(paragraph, popup);
 }
@@ -185,4 +390,20 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
             Constraint::Percentage((100 - percent_x) / 2),
         ])
         .split(v[1])[1]
+}
+
+fn truncate_str(s: &str, max_width: usize) -> String {
+    let limit = max_width.saturating_sub(2);
+    let mut width = 0;
+    let mut result = String::new();
+    for c in s.chars() {
+        let cw = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+        if width + cw > limit {
+            result.push_str("..");
+            return result;
+        }
+        width += cw;
+        result.push(c);
+    }
+    result
 }

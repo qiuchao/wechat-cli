@@ -1,22 +1,37 @@
 {
   "users": [
     {"id": "user_zhang", "name": "张三", "nickname": "张三"},
-    {"id": "user_li", "name": "李四", "nickname": "李四"},
+    {"id": "user_li",   "name": "李四", "nickname": "李四"},
     {"id": "user_wang", "name": "王五", "nickname": "王五"},
-    {"id": "user_zhao", "name": "赵六", "nickname": "赵六"}
+    {"id": "user_zhao", "name": "赵六", "nickname": "赵六"},
+    {"id": "user_chen", "name": "陈七", "nickname": "陈七"}
   ],
   "groups": [
-    {"id": "group_work", "name": "工作群", "members": ["user_zhang", "user_li", "user_wang", "mock_self"]},
-    {"id": "group_family", "name": "家人群", "members": ["user_zhao", "user_zhang", "mock_self"]}
+    {"id": "group_work",   "name": "工作群",   "members": ["user_zhang", "user_li", "user_wang", "mock_self"]},
+    {"id": "group_family", "name": "家人群",   "members": ["user_zhao", "user_zhang", "mock_self"]},
+    {"id": "group_friend", "name": "同学群",   "members": ["user_chen", "user_li", "user_wang", "mock_self"]}
   ],
   "messages": [
-    {"from": "user_zhang", "to": "mock_self", "type": "text", "content": "你好，在吗？"},
-    {"from": "user_li", "to": "mock_self", "type": "text", "content": "明天开会记得带资料"},
-    {"from": "user_zhang", "to": "group_work", "type": "text", "content": "项目进度更新一下"},
-    {"from": "user_wang", "to": "group_work", "type": "text", "content": "好的，我来整理"},
-    {"from": "user_zhao", "to": "group_family", "type": "text", "content": "周末回家吗？"},
-    {"from": "user_li", "to": "mock_self", "type": "text", "content": "文件发你了，看一下"},
-    {"from": "user_zhang", "to": "mock_self", "type": "text", "content": "收到，谢谢"},
-    {"from": "user_wang", "to": "mock_self", "type": "text", "content": "下午有空吗？"}
+    {"from": "user_zhang", "to": "mock_self",    "type": "text",    "content": "你好，在吗？"},
+    {"from": "user_li",    "to": "mock_self",    "type": "text",    "content": "明天开会记得带资料"},
+    {"from": "user_zhang", "to": "mock_self",    "type": "text",    "content": "最近项目忙死了，周末能帮我review一下代码吗？"},
+    {"from": "user_zhang", "to": "group_work",   "type": "text",    "content": "项目进度更新一下，大家说说本周完成了哪些"},
+    {"from": "user_wang",  "to": "group_work",   "type": "text",    "content": "好的，我来整理，预计今天下午给出报告"},
+    {"from": "user_li",    "to": "group_work",   "type": "text",    "content": "前端部分已完成80%，剩余联调"},
+    {"from": "user_zhao",  "to": "group_family", "type": "text",    "content": "周末回家吗？妈妈让我问你"},
+    {"from": "user_zhao",  "to": "group_family", "type": "text",    "content": "对了，爸爸生日快到了，要一起去吗？"},
+    {"from": "user_li",    "to": "mock_self",    "type": "text",    "content": "文件发你了，看一下"},
+    {"from": "user_li",    "to": "mock_self",    "type": "file",    "content": ""},
+    {"from": "user_zhang", "to": "mock_self",    "type": "text",    "content": "收到，谢谢"},
+    {"from": "user_wang",  "to": "mock_self",    "type": "text",    "content": "下午有空吗？我们去打球"},
+    {"from": "user_wang",  "to": "mock_self",    "type": "image",   "content": ""},
+    {"from": "user_chen",  "to": "mock_self",    "type": "text",    "content": "好久不见！有时间出来聚聚？"},
+    {"from": "user_chen",  "to": "group_friend", "type": "text",    "content": "同学们注意啦，这周五晚上聚餐，有空的都来！"},
+    {"from": "user_li",    "to": "group_friend", "type": "text",    "content": "我去！几点？"},
+    {"from": "user_chen",  "to": "group_friend", "type": "text",    "content": "晚上7点，老地方"},
+    {"from": "user_wang",  "to": "group_friend", "type": "voice",   "content": ""},
+    {"from": "user_zhang", "to": "mock_self",    "type": "text",    "content": "帮我搜一下上次我们讨论架构的记录，关键词是微服务"},
+    {"from": "user_li",    "to": "mock_self",    "type": "text",    "content": "关于微服务拆分方案，我整理了一份文档"},
+    {"from": "user_zhao",  "to": "mock_self",    "type": "text",    "content": "妈妈说让你有空回家，好久没回去了"}
   ]
 }

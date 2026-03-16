@@ -43,6 +43,12 @@ func (h *Handler) HandleRequest(client *Client, req *Request) *Response {
 		return h.handleSendText(req, client)
 	case "message.revoke":
 		return h.handleRevokeMessage(req)
+	case "message.search":
+		return h.handleMessageSearch(req)
+	case "conversation.mark_read":
+		return h.handleMarkRead(req)
+	case "conversation.save_draft":
+		return h.handleSaveDraft(req)
 	case "contact.list":
 		return h.handleContactList(req)
 	default:
@@ -312,6 +318,143 @@ func (h *Handler) handleRevokeMessage(req *Request) *Response {
 	}
 
 	logger.Debug("Message revoked", "account", params.AccountID, "msg_id", params.MessageID)
+	return NewResponse(req.ID, map[string]interface{}{})
+}
+
+func (h *Handler) handleMessageSearch(req *Request) *Response {
+	var params struct {
+		AccountID      string `json:"account_id"`
+		ConversationID string `json:"conversation_id"`
+		Query          string `json:"query"`
+		Limit          int    `json:"limit"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return NewErrorResponse(req.ID, -32602, "Invalid params: "+err.Error())
+	}
+	if params.AccountID == "" || params.Query == "" {
+		return NewErrorResponse(req.ID, -32602, "account_id and query are required")
+	}
+	if params.Limit <= 0 || params.Limit > 200 {
+		params.Limit = 50
+	}
+
+	accDB, err := h.db.AccountDB(params.AccountID)
+	if err != nil {
+		return NewErrorResponse(req.ID, -32000, "Database error: "+err.Error())
+	}
+
+	var rows interface{ Next() bool; Scan(...interface{}) error; Close() error }
+	var queryErr error
+
+	if params.ConversationID != "" {
+		r, e := accDB.Query(
+			`SELECT m.id, m.conversation_id, m.sender_id, m.sender_name, m.msg_type,
+			        COALESCE(m.content,''), m.is_from_self, m.is_revoked, m.created_at
+			 FROM messages_fts f
+			 JOIN messages m ON m.id = f.rowid
+			 WHERE f.content MATCH ? AND m.conversation_id = ?
+			 ORDER BY m.id DESC LIMIT ?`,
+			params.Query, params.ConversationID, params.Limit,
+		)
+		rows, queryErr = r, e
+	} else {
+		r, e := accDB.Query(
+			`SELECT m.id, m.conversation_id, m.sender_id, m.sender_name, m.msg_type,
+			        COALESCE(m.content,''), m.is_from_self, m.is_revoked, m.created_at
+			 FROM messages_fts f
+			 JOIN messages m ON m.id = f.rowid
+			 WHERE f.content MATCH ?
+			 ORDER BY m.id DESC LIMIT ?`,
+			params.Query, params.Limit,
+		)
+		rows, queryErr = r, e
+	}
+	if queryErr != nil {
+		return NewErrorResponse(req.ID, -32000, "Search error: "+queryErr.Error())
+	}
+	defer rows.Close()
+
+	var messages []map[string]interface{}
+	for rows.Next() {
+		var (
+			id             int
+			conversationID string
+			senderID       string
+			senderName     string
+			msgType        string
+			content        string
+			isFromSelf     int
+			isRevoked      int
+			createdAt      string
+		)
+		if err := rows.Scan(&id, &conversationID, &senderID, &senderName, &msgType, &content, &isFromSelf, &isRevoked, &createdAt); err != nil {
+			continue
+		}
+		messages = append(messages, map[string]interface{}{
+			"id":              id,
+			"conversation_id": conversationID,
+			"sender_id":       senderID,
+			"sender_name":     senderName,
+			"msg_type":        msgType,
+			"content":         content,
+			"is_from_self":    isFromSelf == 1,
+			"is_revoked":      isRevoked == 1,
+			"created_at":      createdAt,
+		})
+	}
+
+	if messages == nil {
+		messages = []map[string]interface{}{}
+	}
+	return NewResponse(req.ID, map[string]interface{}{"messages": messages})
+}
+
+func (h *Handler) handleMarkRead(req *Request) *Response {
+	var params struct {
+		AccountID      string `json:"account_id"`
+		ConversationID string `json:"conversation_id"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return NewErrorResponse(req.ID, -32602, "Invalid params: "+err.Error())
+	}
+	if params.AccountID == "" || params.ConversationID == "" {
+		return NewErrorResponse(req.ID, -32602, "account_id and conversation_id are required")
+	}
+
+	accDB, err := h.db.AccountDB(params.AccountID)
+	if err != nil {
+		return NewErrorResponse(req.ID, -32000, "Database error: "+err.Error())
+	}
+
+	_, _ = accDB.Exec(
+		`UPDATE conversations SET unread_count = 0 WHERE id = ?`,
+		params.ConversationID,
+	)
+	return NewResponse(req.ID, map[string]interface{}{})
+}
+
+func (h *Handler) handleSaveDraft(req *Request) *Response {
+	var params struct {
+		AccountID      string `json:"account_id"`
+		ConversationID string `json:"conversation_id"`
+		Draft          string `json:"draft"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return NewErrorResponse(req.ID, -32602, "Invalid params: "+err.Error())
+	}
+	if params.AccountID == "" || params.ConversationID == "" {
+		return NewErrorResponse(req.ID, -32602, "account_id and conversation_id are required")
+	}
+
+	accDB, err := h.db.AccountDB(params.AccountID)
+	if err != nil {
+		return NewErrorResponse(req.ID, -32000, "Database error: "+err.Error())
+	}
+
+	_, _ = accDB.Exec(
+		`UPDATE conversations SET draft = ? WHERE id = ?`,
+		params.Draft, params.ConversationID,
+	)
 	return NewResponse(req.ID, map[string]interface{}{})
 }
 

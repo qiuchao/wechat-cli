@@ -5,27 +5,38 @@ use unicode_width::UnicodeWidthStr;
 pub enum ViewMode {
     Conversations,
     Chat,
+    /// 搜索模式（会话内 or 全局）
+    Search,
+    /// 转发会话选择器
+    ForwardPicker,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum InputMode {
     Normal,
     Editing,
+    /// 命令输入（/ 前缀）
+    Command,
 }
 
-/// 当前焦点面板
 #[derive(Debug, Clone, PartialEq)]
 pub enum FocusPane {
     ConversationList,
     MessageList,
 }
 
-/// 消息操作菜单状态
 #[derive(Debug, Clone, PartialEq)]
 pub enum MessageAction {
     None,
-    /// 菜单展开，选中哪个选项
     Menu(usize),
+}
+
+/// 消息发送状态
+#[derive(Debug, Clone, PartialEq)]
+pub enum SendStatus {
+    Sending,
+    Sent,
+    Failed,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -41,6 +52,8 @@ pub struct Conversation {
     pub last_message_at: String,
     #[serde(default)]
     pub unread_count: i64,
+    #[serde(default)]
+    pub draft: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -63,6 +76,9 @@ pub struct Message {
     pub is_revoked: bool,
     #[serde(default)]
     pub created_at: String,
+    /// 仅本地状态，不从服务端反序列化
+    #[serde(skip)]
+    pub send_status: Option<SendStatus>,
 }
 
 pub struct App {
@@ -83,16 +99,34 @@ pub struct App {
     pub messages: Vec<Message>,
     pub message_scroll: usize,
 
-    /// 消息列表中当前选中的索引（None = 没有选中）
     pub selected_message: Option<usize>,
-    /// 当前消息操作菜单状态
     pub message_action: MessageAction,
 
-    /// 引用回复的消息（写输入前设置）
     pub reply_to: Option<Message>,
 
-    pub input: String,
+    /// 多行输入内容（Vec 的每个元素是一行）
+    pub input_lines: Vec<String>,
+    /// 当前光标所在行
+    pub input_row: usize,
+    /// 当前光标在该行的字符位置
     pub cursor_position: usize,
+
+    /// 命令输入内容（/ 后面的字符串）
+    pub command_input: String,
+
+    /// 搜索查询词
+    pub search_query: String,
+    /// 搜索结果
+    pub search_results: Vec<Message>,
+    /// 搜索结果选中索引
+    pub search_selected: usize,
+    /// 搜索模式：true = 会话内，false = 全局
+    pub search_in_conversation: bool,
+
+    /// 转发选择器：选中的会话索引
+    pub forward_selected: usize,
+    /// 待转发的消息
+    pub forward_message: Option<Message>,
 
     pub status_message: String,
     pub connected: bool,
@@ -118,8 +152,16 @@ impl App {
             selected_message: None,
             message_action: MessageAction::None,
             reply_to: None,
-            input: String::new(),
+            input_lines: vec![String::new()],
+            input_row: 0,
             cursor_position: 0,
+            command_input: String::new(),
+            search_query: String::new(),
+            search_results: Vec::new(),
+            search_selected: 0,
+            search_in_conversation: false,
+            forward_selected: 0,
+            forward_message: None,
             status_message: "启动中...".to_string(),
             connected: false,
             need_load_conversations: false,
@@ -172,6 +214,15 @@ impl App {
         self.selected_message = None;
         self.message_action = MessageAction::None;
         self.reply_to = None;
+        // 恢复草稿
+        let draft = conv.draft.clone();
+        self.input_lines = if draft.is_empty() {
+            vec![String::new()]
+        } else {
+            draft.lines().map(String::from).collect()
+        };
+        self.input_row = self.input_lines.len().saturating_sub(1);
+        self.cursor_position = self.current_line().chars().count();
         self.view_mode = ViewMode::Chat;
         self.input_mode = InputMode::Normal;
         self.focus_pane = FocusPane::MessageList;
@@ -184,7 +235,8 @@ impl App {
         self.message_action = MessageAction::None;
         self.selected_message = None;
         self.reply_to = None;
-        self.input.clear();
+        self.input_lines = vec![String::new()];
+        self.input_row = 0;
         self.cursor_position = 0;
     }
 
@@ -229,33 +281,29 @@ impl App {
 
     // ─── 消息操作菜单 ─────────────────────────────────────────────────────────
 
-    /// 打开当前选中消息的操作菜单
     pub fn open_message_menu(&mut self) {
         if self.selected_message.is_some() {
             self.message_action = MessageAction::Menu(0);
         }
     }
 
-    /// 获取菜单选项列表（根据是否是自己的消息动态决定）
     pub fn menu_items(&self) -> Vec<&'static str> {
         if let Some(idx) = self.selected_message {
             if let Some(msg) = self.messages.get(idx) {
                 if msg.is_from_self && !msg.is_revoked {
-                    return vec!["引用回复", "撤回消息"];
+                    return vec!["引用回复", "转发消息", "撤回消息"];
                 }
+                return vec!["引用回复", "转发消息"];
             }
         }
-        vec!["引用回复"]
+        vec!["引用回复", "转发消息"]
     }
 
     pub fn menu_up(&mut self) {
         if let MessageAction::Menu(i) = &self.message_action {
             let len = self.menu_items().len();
-            if *i > 0 {
-                self.message_action = MessageAction::Menu(i - 1);
-            } else {
-                self.message_action = MessageAction::Menu(len - 1);
-            }
+            let new_i = if *i > 0 { i - 1 } else { len - 1 };
+            self.message_action = MessageAction::Menu(new_i);
         }
     }
 
@@ -294,64 +342,183 @@ impl App {
         self.reply_to = None;
     }
 
-    // ─── 滚动 ─────────────────────────────────────────────────────────────────
+    // ─── 转发 ─────────────────────────────────────────────────────────────────
 
-    pub fn scroll_messages_up(&mut self) {
-        self.message_scroll = self.message_scroll.saturating_add(3);
+    pub fn start_forward(&mut self) {
+        if let Some(idx) = self.selected_message {
+            if let Some(msg) = self.messages.get(idx) {
+                self.forward_message = Some(msg.clone());
+                self.forward_selected = self.selected_conversation;
+                self.message_action = MessageAction::None;
+                self.view_mode = ViewMode::ForwardPicker;
+            }
+        }
     }
 
-    pub fn scroll_messages_down(&mut self) {
-        self.message_scroll = self.message_scroll.saturating_sub(3);
+    pub fn forward_up(&mut self) {
+        if self.forward_selected > 0 {
+            self.forward_selected -= 1;
+        }
     }
 
-    // ─── 输入框 ───────────────────────────────────────────────────────────────
+    pub fn forward_down(&mut self) {
+        if !self.conversations.is_empty()
+            && self.forward_selected < self.conversations.len() - 1
+        {
+            self.forward_selected += 1;
+        }
+    }
+
+    pub fn cancel_forward(&mut self) {
+        self.forward_message = None;
+        self.view_mode = ViewMode::Chat;
+    }
+
+    // ─── 搜索 ─────────────────────────────────────────────────────────────────
+
+    pub fn open_search(&mut self, in_conversation: bool) {
+        self.search_query.clear();
+        self.search_results.clear();
+        self.search_selected = 0;
+        self.search_in_conversation = in_conversation;
+        self.view_mode = ViewMode::Search;
+    }
+
+    pub fn search_up(&mut self) {
+        if self.search_selected > 0 {
+            self.search_selected -= 1;
+        }
+    }
+
+    pub fn search_down(&mut self) {
+        if !self.search_results.is_empty()
+            && self.search_selected < self.search_results.len() - 1
+        {
+            self.search_selected += 1;
+        }
+    }
+
+    pub fn close_search(&mut self) {
+        self.search_results.clear();
+        self.search_query.clear();
+        self.view_mode = if self.current_conversation_id.is_some() {
+            ViewMode::Chat
+        } else {
+            ViewMode::Conversations
+        };
+    }
+
+    // ─── 命令系统 ─────────────────────────────────────────────────────────────
+
+    pub fn start_command(&mut self) {
+        self.command_input.clear();
+        self.input_mode = InputMode::Command;
+    }
+
+    pub fn command_push(&mut self, c: char) {
+        self.command_input.push(c);
+    }
+
+    pub fn command_pop(&mut self) {
+        self.command_input.pop();
+    }
+
+    pub fn get_command(&self) -> String {
+        self.command_input.trim().to_string()
+    }
+
+    pub fn cancel_command(&mut self) {
+        self.command_input.clear();
+        self.input_mode = InputMode::Normal;
+    }
+
+    // ─── 多行输入 ─────────────────────────────────────────────────────────────
+
+    pub fn current_line(&self) -> &str {
+        self.input_lines
+            .get(self.input_row)
+            .map(|s| s.as_str())
+            .unwrap_or("")
+    }
+
+    fn current_line_mut(&mut self) -> &mut String {
+        if self.input_row >= self.input_lines.len() {
+            self.input_lines.push(String::new());
+        }
+        &mut self.input_lines[self.input_row]
+    }
 
     fn byte_index(&self) -> usize {
-        self.input
+        self.current_line()
             .char_indices()
             .nth(self.cursor_position)
             .map(|(i, _)| i)
-            .unwrap_or(self.input.len())
+            .unwrap_or(self.current_line().len())
     }
 
     pub fn insert_char(&mut self, c: char) {
         let idx = self.byte_index();
-        self.input.insert(idx, c);
+        self.current_line_mut().insert(idx, c);
         self.cursor_position += 1;
+    }
+
+    /// Shift+Enter：在当前位置换行
+    pub fn insert_newline(&mut self) {
+        let idx = self.byte_index();
+        let rest = self.input_lines[self.input_row].split_off(idx);
+        self.input_row += 1;
+        self.input_lines.insert(self.input_row, rest);
+        self.cursor_position = 0;
     }
 
     pub fn delete_char(&mut self) {
         if self.cursor_position > 0 {
-            let current = self.byte_index();
+            let current_byte = self.byte_index();
             self.cursor_position -= 1;
-            let prev = self.byte_index();
-            self.input.drain(prev..current);
+            let prev_byte = self.byte_index();
+            self.input_lines[self.input_row].drain(prev_byte..current_byte);
+        } else if self.input_row > 0 {
+            // 合并到上一行
+            let current = self.input_lines.remove(self.input_row);
+            self.input_row -= 1;
+            let prev_len = self.input_lines[self.input_row].chars().count();
+            self.input_lines[self.input_row].push_str(&current);
+            self.cursor_position = prev_len;
         }
     }
 
     pub fn delete_char_forward(&mut self) {
-        let char_count = self.input.chars().count();
-        if self.cursor_position < char_count {
+        let line_len = self.current_line().chars().count();
+        if self.cursor_position < line_len {
             let current = self.byte_index();
-            let next = self.input[current..]
+            let next = self.input_lines[self.input_row][current..]
                 .char_indices()
                 .nth(1)
                 .map(|(i, _)| current + i)
-                .unwrap_or(self.input.len());
-            self.input.drain(current..next);
+                .unwrap_or(self.input_lines[self.input_row].len());
+            self.input_lines[self.input_row].drain(current..next);
+        } else if self.input_row + 1 < self.input_lines.len() {
+            let next_line = self.input_lines.remove(self.input_row + 1);
+            self.input_lines[self.input_row].push_str(&next_line);
         }
     }
 
     pub fn move_cursor_left(&mut self) {
         if self.cursor_position > 0 {
             self.cursor_position -= 1;
+        } else if self.input_row > 0 {
+            self.input_row -= 1;
+            self.cursor_position = self.current_line().chars().count();
         }
     }
 
     pub fn move_cursor_right(&mut self) {
-        let char_count = self.input.chars().count();
-        if self.cursor_position < char_count {
+        let line_len = self.current_line().chars().count();
+        if self.cursor_position < line_len {
             self.cursor_position += 1;
+        } else if self.input_row + 1 < self.input_lines.len() {
+            self.input_row += 1;
+            self.cursor_position = 0;
         }
     }
 
@@ -360,24 +527,49 @@ impl App {
     }
 
     pub fn cursor_end(&mut self) {
-        self.cursor_position = self.input.chars().count();
+        self.cursor_position = self.current_line().chars().count();
     }
 
     pub fn clear_input(&mut self) {
-        self.input.clear();
+        self.input_lines = vec![String::new()];
+        self.input_row = 0;
         self.cursor_position = 0;
     }
 
+    /// 获取完整输入内容并清空
     pub fn get_input_and_clear(&mut self) -> String {
-        let text = self.input.clone();
-        self.input.clear();
-        self.cursor_position = 0;
+        let text = self.input_lines.join("\n");
+        self.clear_input();
         text
     }
 
+    /// 当前输入是否为空
+    pub fn input_is_empty(&self) -> bool {
+        self.input_lines.iter().all(|l| l.is_empty())
+    }
+
+    /// 输入框总行数
+    pub fn input_line_count(&self) -> usize {
+        self.input_lines.len()
+    }
+
     pub fn visual_cursor_position(&self) -> usize {
-        let before: String = self.input.chars().take(self.cursor_position).collect();
+        let before: String = self
+            .current_line()
+            .chars()
+            .take(self.cursor_position)
+            .collect();
         UnicodeWidthStr::width(before.as_str())
+    }
+
+    // ─── 滚动 ─────────────────────────────────────────────────────────────────
+
+    pub fn scroll_messages_up(&mut self) {
+        self.message_scroll = self.message_scroll.saturating_add(3);
+    }
+
+    pub fn scroll_messages_down(&mut self) {
+        self.message_scroll = self.message_scroll.saturating_sub(3);
     }
 
     // ─── 事件处理 ─────────────────────────────────────────────────────────────
