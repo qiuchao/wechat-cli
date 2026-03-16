@@ -3,6 +3,8 @@ package api
 import (
 	"encoding/json"
 	"fmt"
+	"html"
+	"strings"
 	"time"
 
 	"github.com/qiuchao/wechat-cli/daemon/account"
@@ -43,6 +45,8 @@ func (h *Handler) HandleRequest(client *Client, req *Request) *Response {
 		return h.handleSendText(req, client)
 	case "message.revoke":
 		return h.handleRevokeMessage(req)
+	case "message.export":
+		return h.handleMessageExport(req)
 	case "message.search":
 		return h.handleMessageSearch(req)
 	case "conversation.mark_read":
@@ -191,11 +195,11 @@ func (h *Handler) handleConversationMessages(req *Request) *Response {
 	var args []interface{}
 
 	if params.BeforeID > 0 {
-		query = `SELECT id, conversation_id, sender_id, sender_name, msg_type, COALESCE(content, ''), COALESCE(media_url, ''), COALESCE(media_local_path, ''), COALESCE(reply_to_id, 0), is_from_self, is_revoked, COALESCE(extra_data, ''), send_status, created_at
+		query = `SELECT id, conversation_id, sender_id, sender_name, msg_type, COALESCE(content, ''), COALESCE(media_url, ''), COALESCE(media_local_path, ''), COALESCE(reply_to_id, 0), is_from_self, is_revoked, COALESCE(original_content, ''), COALESCE(extra_data, ''), send_status, created_at
 				 FROM messages WHERE conversation_id = ? AND id < ? ORDER BY id DESC LIMIT ?`
 		args = []interface{}{params.ConversationID, params.BeforeID, params.Limit}
 	} else {
-		query = `SELECT id, conversation_id, sender_id, sender_name, msg_type, COALESCE(content, ''), COALESCE(media_url, ''), COALESCE(media_local_path, ''), COALESCE(reply_to_id, 0), is_from_self, is_revoked, COALESCE(extra_data, ''), send_status, created_at
+		query = `SELECT id, conversation_id, sender_id, sender_name, msg_type, COALESCE(content, ''), COALESCE(media_url, ''), COALESCE(media_local_path, ''), COALESCE(reply_to_id, 0), is_from_self, is_revoked, COALESCE(original_content, ''), COALESCE(extra_data, ''), send_status, created_at
 				 FROM messages WHERE conversation_id = ? ORDER BY id DESC LIMIT ?`
 		args = []interface{}{params.ConversationID, params.Limit}
 	}
@@ -209,12 +213,12 @@ func (h *Handler) handleConversationMessages(req *Request) *Response {
 	var messages []map[string]interface{}
 	for rows.Next() {
 		var (
-			id, replyToID                                                     int
-			conversationID, senderID, senderName, msgType, content            string
-			mediaURL, mediaLocalPath, extraData, sendStatus, createdAtStr     string
-			isFromSelf, isRevoked                                             int
+			id, replyToID                                                              int
+			conversationID, senderID, senderName, msgType, content                   string
+			mediaURL, mediaLocalPath, originalContent, extraData, sendStatus, createdAtStr string
+			isFromSelf, isRevoked                                                     int
 		)
-		if err := rows.Scan(&id, &conversationID, &senderID, &senderName, &msgType, &content, &mediaURL, &mediaLocalPath, &replyToID, &isFromSelf, &isRevoked, &extraData, &sendStatus, &createdAtStr); err != nil {
+		if err := rows.Scan(&id, &conversationID, &senderID, &senderName, &msgType, &content, &mediaURL, &mediaLocalPath, &replyToID, &isFromSelf, &isRevoked, &originalContent, &extraData, &sendStatus, &createdAtStr); err != nil {
 			logger.Error("Failed to scan message", "err", err)
 			continue
 		}
@@ -230,6 +234,7 @@ func (h *Handler) handleConversationMessages(req *Request) *Response {
 			"reply_to_id":      replyToID,
 			"is_from_self":     isFromSelf == 1,
 			"is_revoked":       isRevoked == 1,
+			"original_content": originalContent,
 			"extra_data":       extraData,
 			"send_status":      sendStatus,
 			"created_at":       createdAtStr,
@@ -305,7 +310,7 @@ func (h *Handler) handleRevokeMessage(req *Request) *Response {
 	}
 
 	result, err := accDB.Exec(
-		`UPDATE messages SET is_revoked = 1, content = '' WHERE id = ? AND is_from_self = 1`,
+		`UPDATE messages SET is_revoked = 1, original_content = content, content = '' WHERE id = ? AND is_from_self = 1`,
 		params.MessageID,
 	)
 	if err != nil {
@@ -509,4 +514,157 @@ func (h *Handler) handleContactList(req *Request) *Response {
 	return NewResponse(req.ID, map[string]interface{}{
 		"contacts": contacts,
 	})
+}
+
+func (h *Handler) handleMessageExport(req *Request) *Response {
+	var params struct {
+		AccountID      string `json:"account_id"`
+		ConversationID string `json:"conversation_id"`
+		Format         string `json:"format"` // "json" | "html"
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return NewErrorResponse(req.ID, -32602, "Invalid params: "+err.Error())
+	}
+	if params.AccountID == "" || params.ConversationID == "" {
+		return NewErrorResponse(req.ID, -32602, "account_id and conversation_id are required")
+	}
+	if params.Format == "" {
+		params.Format = "json"
+	}
+
+	accDB, err := h.db.AccountDB(params.AccountID)
+	if err != nil {
+		return NewErrorResponse(req.ID, -32000, "Database error: "+err.Error())
+	}
+
+	// 获取会话信息
+	var convName string
+	_ = accDB.QueryRow(`SELECT display_name FROM conversations WHERE id = ?`, params.ConversationID).Scan(&convName)
+	if convName == "" {
+		convName = params.ConversationID
+	}
+
+	// 获取所有消息（不限制条数）
+	rows, err := accDB.Query(
+		`SELECT id, sender_id, sender_name, msg_type, COALESCE(content,''), is_from_self, is_revoked, COALESCE(original_content,''), created_at
+		 FROM messages WHERE conversation_id = ? ORDER BY id ASC`,
+		params.ConversationID,
+	)
+	if err != nil {
+		return NewErrorResponse(req.ID, -32000, "Query error: "+err.Error())
+	}
+	defer rows.Close()
+
+	var msgs []exportMsg
+	for rows.Next() {
+		var (
+			m          exportMsg
+			isFromSelf int
+			isRevoked  int
+		)
+		if err := rows.Scan(&m.ID, &m.SenderID, &m.SenderName, &m.MsgType, &m.Content, &isFromSelf, &isRevoked, &m.OriginalContent, &m.CreatedAt); err != nil {
+			continue
+		}
+		m.IsFromSelf = isFromSelf == 1
+		m.IsRevoked = isRevoked == 1
+		msgs = append(msgs, m)
+	}
+
+	switch params.Format {
+	case "html":
+		content := buildHTMLExport(convName, msgs)
+		return NewResponse(req.ID, map[string]interface{}{
+			"format":  "html",
+			"name":    convName,
+			"content": content,
+			"count":   len(msgs),
+		})
+	default:
+		data, _ := json.MarshalIndent(map[string]interface{}{
+			"conversation": convName,
+			"exported_at":  time.Now().Format(time.RFC3339),
+			"messages":     msgs,
+		}, "", "  ")
+		return NewResponse(req.ID, map[string]interface{}{
+			"format":  "json",
+			"name":    convName,
+			"content": string(data),
+			"count":   len(msgs),
+		})
+	}
+}
+
+type exportMsg struct {
+	ID              int    `json:"id"`
+	SenderID        string `json:"sender_id"`
+	SenderName      string `json:"sender_name"`
+	MsgType         string `json:"msg_type"`
+	Content         string `json:"content"`
+	IsFromSelf      bool   `json:"is_from_self"`
+	IsRevoked       bool   `json:"is_revoked"`
+	OriginalContent string `json:"original_content,omitempty"`
+	CreatedAt       string `json:"created_at"`
+}
+
+func buildHTMLExport(convName string, msgs []exportMsg) string {
+	var sb strings.Builder
+	sb.WriteString(`<!DOCTYPE html><html lang="zh"><head><meta charset="UTF-8">`)
+	sb.WriteString(`<title>` + html.EscapeString(convName) + `</title>`)
+	sb.WriteString(`<style>
+body{font-family:"PingFang SC","Microsoft YaHei",sans-serif;background:#f5f5f5;margin:0;padding:20px}
+h1{color:#333;border-bottom:2px solid #07c160;padding-bottom:8px}
+.msg{display:flex;margin:8px 0;gap:10px}
+.msg.self{flex-direction:row-reverse}
+.bubble{max-width:60%;padding:8px 12px;border-radius:10px;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.1);word-break:break-word}
+.msg.self .bubble{background:#07c160;color:#fff}
+.meta{font-size:12px;color:#999;margin-bottom:4px}
+.msg.self .meta{text-align:right}
+.revoked{color:#999;font-style:italic}
+.original{font-size:11px;color:#aaa;border-left:3px solid #ddd;padding-left:6px;margin-top:4px}
+.system-msg{text-align:center;color:#999;font-size:12px;margin:12px 0}
+</style></head><body>`)
+	sb.WriteString(`<h1>` + html.EscapeString(convName) + `</h1>`)
+
+	for _, m := range msgs {
+		if m.MsgType == "system" {
+			sb.WriteString(`<div class="system-msg">` + html.EscapeString(m.Content) + `</div>`)
+			continue
+		}
+		cls := "msg"
+		if m.IsFromSelf {
+			cls += " self"
+		}
+		name := m.SenderName
+		if m.IsFromSelf {
+			name = "我"
+		}
+		t := m.CreatedAt
+		if len(t) > 16 {
+			t = t[:16]
+		}
+		sb.WriteString(`<div class="` + cls + `"><div class="bubble">`)
+		sb.WriteString(`<div class="meta">` + html.EscapeString(name) + ` · ` + t + `</div>`)
+		if m.IsRevoked {
+			sb.WriteString(`<div class="revoked">[消息已撤回]</div>`)
+			if m.OriginalContent != "" {
+				sb.WriteString(`<div class="original">原内容: ` + html.EscapeString(m.OriginalContent) + `</div>`)
+			}
+		} else {
+			switch m.MsgType {
+			case "image":
+				sb.WriteString(`[图片]`)
+			case "voice":
+				sb.WriteString(`[语音]`)
+			case "video":
+				sb.WriteString(`[视频]`)
+			case "file":
+				sb.WriteString(`[文件]`)
+			default:
+				sb.WriteString(html.EscapeString(m.Content))
+			}
+		}
+		sb.WriteString(`</div></div>`)
+	}
+	sb.WriteString(`</body></html>`)
+	return sb.String()
 }

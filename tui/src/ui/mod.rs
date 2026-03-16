@@ -350,6 +350,8 @@ fn render_help(frame: &mut Frame, area: Rect, theme: &Theme) {
             Style::default().fg(theme.title).add_modifier(Modifier::BOLD),
         )),
         Line::from("  /search <词> 搜索消息"),
+        Line::from("  /export json 导出聊天记录（JSON）"),
+        Line::from("  /export html 导出聊天记录（HTML）"),
         Line::from("  /logout      登出"),
         Line::from("  /help        显示帮助"),
         Line::from(""),

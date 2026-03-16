@@ -74,6 +74,9 @@ pub struct Message {
     pub is_from_self: bool,
     #[serde(default)]
     pub is_revoked: bool,
+    /// 防撤回保存的原始内容
+    #[serde(default)]
+    pub original_content: String,
     #[serde(default)]
     pub created_at: String,
     /// 仅本地状态，不从服务端反序列化
@@ -128,6 +131,11 @@ pub struct App {
     /// 待转发的消息
     pub forward_message: Option<Message>,
 
+    /// 是否还有更多历史消息可加载
+    pub has_more_messages: bool,
+    /// 正在加载更多消息中
+    pub loading_more: bool,
+
     pub status_message: String,
     pub connected: bool,
     pub need_load_conversations: bool,
@@ -162,6 +170,8 @@ impl App {
             search_in_conversation: false,
             forward_selected: 0,
             forward_message: None,
+            has_more_messages: false,
+            loading_more: false,
             status_message: "启动中...".to_string(),
             connected: false,
             need_load_conversations: false,
@@ -214,6 +224,8 @@ impl App {
         self.selected_message = None;
         self.message_action = MessageAction::None;
         self.reply_to = None;
+        self.has_more_messages = false;
+        self.loading_more = false;
         // 恢复草稿
         let draft = conv.draft.clone();
         self.input_lines = if draft.is_empty() {

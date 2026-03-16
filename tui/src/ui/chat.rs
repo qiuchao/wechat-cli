@@ -83,8 +83,24 @@ fn render_messages(
         return;
     }
 
-    let all_lines =
+    let mut all_lines =
         build_message_lines(&app.messages, app.selected_message, theme, inner_width);
+
+    // 顶部加载更多提示
+    if app.has_more_messages || app.loading_more {
+        let hint = if app.loading_more {
+            Line::from(Span::styled(
+                " ⏳ 加载中...",
+                Style::default().fg(theme.dim),
+            ))
+        } else {
+            Line::from(Span::styled(
+                " ↑ k/PageUp 加载更多历史消息",
+                Style::default().fg(theme.dim),
+            ))
+        };
+        all_lines.insert(0, hint);
+    }
     let total = all_lines.len();
 
     let scroll = app.message_scroll.min(total.saturating_sub(inner_height));
@@ -227,6 +243,20 @@ fn build_message_lines<'a>(
     for (idx, msg) in messages.iter().enumerate() {
         let is_selected = selected_message == Some(idx);
 
+        // 系统消息/拍一拍：居中单行展示
+        if matches!(msg.msg_type.as_str(), "system" | "tickle") {
+            let text = format!("─ {} ─", msg.content);
+            let style = Style::default().fg(theme.dim).add_modifier(Modifier::ITALIC);
+            let sel_style = if is_selected {
+                style.bg(theme.selected_bg)
+            } else {
+                style
+            };
+            lines.push(Line::from(Span::styled(text, sel_style)));
+            lines.push(Line::from(""));
+            continue;
+        }
+
         let name = if msg.is_from_self {
             "我".to_string()
         } else {
@@ -288,6 +318,25 @@ fn build_message_lines<'a>(
                     .bg(content_bg)
                     .add_modifier(Modifier::ITALIC),
             )));
+            // 防撤回：显示原始内容
+            if !msg.original_content.is_empty() {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        "  [防撤回] ",
+                        Style::default()
+                            .fg(Color::Rgb(250, 179, 135))
+                            .bg(content_bg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        msg.original_content.clone(),
+                        Style::default()
+                            .fg(theme.dim)
+                            .bg(content_bg)
+                            .add_modifier(Modifier::ITALIC),
+                    ),
+                ]));
+            }
         } else if msg.content.is_empty() {
             let type_hint = match msg.msg_type.as_str() {
                 "image" => "  [图片]",

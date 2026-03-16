@@ -6,8 +6,10 @@ mod theme;
 mod ui;
 
 use app::{
-    App, Conversation, FocusPane, InputMode, Message, MessageAction, SendStatus, ViewMode,
+    App, Conversation, FocusPane, InputMode, Message, MessageAction, SendStatus,
+    ViewMode,
 };
+use std::fs;
 use config::TuiConfig;
 use connection::DaemonConnection;
 use event::AppEvent;
@@ -344,9 +346,20 @@ async fn handle_key_msg_list(
         KeyCode::Char('/') if app.selected_message.is_none() => {
             app.open_search(app.current_conversation_id.is_some());
         }
-        KeyCode::Char('k') | KeyCode::Up => app.move_message_up(),
+        KeyCode::Char('k') | KeyCode::Up => {
+            app.move_message_up();
+            if app.selected_message == Some(0) && !app.loading_more && app.has_more_messages {
+                load_more_messages(app, conn).await;
+            }
+        }
         KeyCode::Char('j') | KeyCode::Down => app.move_message_down(),
-        KeyCode::PageUp => app.scroll_messages_up(),
+        KeyCode::PageUp => {
+            app.scroll_messages_up();
+            // 滚到顶时触发加载更多
+            if app.message_scroll > 0 && !app.loading_more && app.has_more_messages {
+                load_more_messages(app, conn).await;
+            }
+        }
         KeyCode::PageDown => app.scroll_messages_down(),
         KeyCode::Enter if app.selected_message.is_some() => app.open_message_menu(),
         KeyCode::Char('?') => app.show_help = true,
@@ -506,6 +519,10 @@ async fn execute_command(
                 app.status_message = "已登出".to_string();
             }
         }
+        "export" | "e" => {
+            let fmt = if arg.is_empty() { "json" } else { arg };
+            do_export(app, fmt, conn).await;
+        }
         "help" | "h" => {
             app.show_help = true;
         }
@@ -517,6 +534,77 @@ async fn execute_command(
             app.status_message = format!("未知命令: /{}", name);
         }
     }
+}
+
+async fn do_export(app: &mut App, format: &str, conn: Option<&DaemonConnection>) {
+    let (Some(c), Some(aid), Some(cid)) = (
+        conn,
+        app.account_id.as_deref(),
+        app.current_conversation_id.as_deref(),
+    ) else {
+        app.status_message = "请先打开一个会话再导出".to_string();
+        return;
+    };
+
+    let fmt = match format {
+        "html" | "h" => "html",
+        _ => "json",
+    };
+
+    app.status_message = format!("正在导出 {}...", fmt.to_uppercase());
+
+    match c
+        .send_request(
+            "message.export",
+            json!({
+                "account_id": aid,
+                "conversation_id": cid,
+                "format": fmt,
+            }),
+        )
+        .await
+    {
+        Ok(result) => {
+            let content = result
+                .get("content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let name = result
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("export")
+                .to_string();
+            let count = result.get("count").and_then(|v| v.as_i64()).unwrap_or(0);
+
+            let filename = format!(
+                "{}-{}.{}",
+                sanitize_filename(&name),
+                chrono::Local::now().format("%Y%m%d_%H%M%S"),
+                fmt
+            );
+
+            match fs::write(&filename, content.as_bytes()) {
+                Ok(_) => {
+                    app.status_message =
+                        format!("已导出 {} 条消息 → {}", count, filename);
+                }
+                Err(e) => {
+                    app.status_message = format!("写入文件失败: {}", e);
+                }
+            }
+        }
+        Err(e) => {
+            app.status_message = format!("导出失败: {}", e);
+        }
+    }
+}
+
+fn sanitize_filename(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .take(30)
+        .collect()
 }
 
 // ─── 菜单执行 ──────────────────────────────────────────────────────────────────
@@ -731,6 +819,8 @@ async fn revoke_message(app: &mut App, conn: Option<&DaemonConnection>) {
     }
 }
 
+const PAGE_SIZE: i64 = 50;
+
 async fn load_messages(app: &mut App, conn: Option<&DaemonConnection>) {
     let (Some(c), Some(aid), Some(cid)) = (
         conn,
@@ -745,7 +835,7 @@ async fn load_messages(app: &mut App, conn: Option<&DaemonConnection>) {
             json!({
                 "account_id": aid,
                 "conversation_id": cid,
-                "limit": 50,
+                "limit": PAGE_SIZE,
             }),
         )
         .await
@@ -753,6 +843,7 @@ async fn load_messages(app: &mut App, conn: Option<&DaemonConnection>) {
         Ok(result) => {
             if let Some(msgs) = result.get("messages") {
                 if let Ok(list) = serde_json::from_value::<Vec<Message>>(msgs.clone()) {
+                    app.has_more_messages = list.len() as i64 >= PAGE_SIZE;
                     app.messages = list;
                     app.message_scroll = 0;
                 }
@@ -762,6 +853,64 @@ async fn load_messages(app: &mut App, conn: Option<&DaemonConnection>) {
             app.status_message = format!("加载消息失败: {}", e);
         }
     }
+}
+
+async fn load_more_messages(app: &mut App, conn: Option<&DaemonConnection>) {
+    let (Some(c), Some(aid), Some(cid)) = (
+        conn,
+        app.account_id.as_deref(),
+        app.current_conversation_id.as_deref(),
+    ) else {
+        return;
+    };
+    let oldest_id = match app.messages.first().map(|m| m.id) {
+        Some(id) if id > 0 => id,
+        _ => return,
+    };
+
+    app.loading_more = true;
+    app.status_message = "加载更多消息...".to_string();
+
+    match c
+        .send_request(
+            "conversation.messages",
+            json!({
+                "account_id": aid,
+                "conversation_id": cid,
+                "limit": PAGE_SIZE,
+                "before_id": oldest_id,
+            }),
+        )
+        .await
+    {
+        Ok(result) => {
+            if let Some(msgs) = result.get("messages") {
+                if let Ok(mut older) = serde_json::from_value::<Vec<Message>>(msgs.clone()) {
+                    let loaded = older.len();
+                    app.has_more_messages = loaded as i64 >= PAGE_SIZE;
+                    // older 是倒序（最新在前），先反转再 prepend
+                    older.reverse();
+                    let prev_count = app.messages.len();
+                    older.extend(app.messages.drain(..));
+                    app.messages = older;
+                    // 保持滚动位置：新消息插入顶部，选中索引偏移
+                    let added = app.messages.len() - prev_count;
+                    if let Some(ref mut sel) = app.selected_message {
+                        *sel += added;
+                    }
+                    app.status_message = if loaded == 0 {
+                        "已加载全部历史消息".to_string()
+                    } else {
+                        format!("已加载 {} 条历史消息", loaded)
+                    };
+                }
+            }
+        }
+        Err(e) => {
+            app.status_message = format!("加载失败: {}", e);
+        }
+    }
+    app.loading_more = false;
 }
 
 async fn send_message(app: &mut App, conn: Option<&DaemonConnection>, content: &str) {
@@ -790,6 +939,7 @@ async fn send_message(app: &mut App, conn: Option<&DaemonConnection>, content: &
         content: content_owned.clone(),
         is_from_self: true,
         is_revoked: false,
+        original_content: String::new(),
         created_at: now.clone(),
         send_status: Some(SendStatus::Sending),
     };

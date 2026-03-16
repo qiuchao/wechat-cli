@@ -61,6 +61,7 @@ func InitAccountDB(db *sql.DB) error {
 		reply_to_id INTEGER,
 		is_from_self INTEGER DEFAULT 0,
 		is_revoked INTEGER DEFAULT 0,
+		original_content TEXT,
 		extra_data TEXT,
 		send_status TEXT DEFAULT 'sent',
 		created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
@@ -98,6 +99,10 @@ func InitAccountDB(db *sql.DB) error {
 		created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 	);
 	`
-	_, err := db.Exec(schema)
-	return err
+	if _, err := db.Exec(schema); err != nil {
+		return err
+	}
+	// 迁移：为旧数据库添加 original_content 列（忽略列已存在错误）
+	_, _ = db.Exec(`ALTER TABLE messages ADD COLUMN original_content TEXT`)
+	return nil
 }

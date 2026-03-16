@@ -2,6 +2,7 @@ package testmode
 
 import (
 	"database/sql"
+	"fmt"
 	"math/rand"
 	"time"
 
@@ -13,6 +14,18 @@ var randomMessages = []string{
 	"哈哈哈", "今天天气不错", "周末去哪玩？", "加油💪", "晚安🌙",
 	"早上好☀️", "发个红包呗", "收到", "OK没问题", "我知道了",
 	"稍等一下", "马上到", "已经发了", "看到了", "确认一下",
+}
+
+var tickleMessages = []string{
+	`%s 拍了拍 你`,
+	`%s 拍了拍 你 的脑袋`,
+	`%s 轻轻拍了拍 你`,
+}
+
+var systemMessages = []string{
+	`%s 加入了群聊`,
+	`你们已经是好友了，可以开始聊天了`,
+	`%s 修改了群名称`,
 }
 
 type MessageSimulator struct {
@@ -47,6 +60,7 @@ func (s *MessageSimulator) run() {
 	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
 	ticker := time.NewTicker(s.interval)
 	defer ticker.Stop()
+	count := 0
 
 	for {
 		select {
@@ -54,8 +68,81 @@ func (s *MessageSimulator) run() {
 			logger.Info("Message simulator stopped", "account", s.accountID)
 			return
 		case <-ticker.C:
-			s.sendRandomMessage(rng)
+			count++
+			// 每 5 条普通消息穿插 1 条系统/拍一拍消息
+			if count%5 == 0 {
+				s.sendSpecialMessage(rng)
+			} else {
+				s.sendRandomMessage(rng)
+			}
 		}
+	}
+}
+
+func (s *MessageSimulator) sendSpecialMessage(rng *rand.Rand) {
+	if len(s.testData.Users) == 0 {
+		return
+	}
+	user := s.testData.Users[rng.Intn(len(s.testData.Users))]
+	conversationID := user.ID
+
+	// 30% 概率发系统消息（群内），70% 拍一拍
+	var msgType, content string
+	if rng.Intn(10) < 3 && len(s.testData.Groups) > 0 {
+		group := s.testData.Groups[rng.Intn(len(s.testData.Groups))]
+		conversationID = group.ID
+		tmpl := systemMessages[rng.Intn(len(systemMessages))]
+		content = fmt.Sprintf(tmpl, user.Nickname)
+		msgType = "system"
+	} else {
+		tmpl := tickleMessages[rng.Intn(len(tickleMessages))]
+		content = fmt.Sprintf(tmpl, user.Nickname)
+		msgType = "tickle"
+	}
+
+	now := time.Now().Format(time.RFC3339)
+	result, err := s.db.Exec(
+		`INSERT INTO messages (conversation_id, sender_id, sender_name, msg_type, content, is_from_self, created_at)
+		 VALUES (?, ?, ?, ?, ?, 0, ?)`,
+		conversationID, user.ID, user.Nickname, msgType, content, now,
+	)
+	if err != nil {
+		return
+	}
+	msgID, _ := result.LastInsertId()
+
+	_, _ = s.db.Exec(
+		`UPDATE conversations SET last_message = ?, last_message_at = ?, unread_count = unread_count + 1, updated_at = ? WHERE id = ?`,
+		content, now, now, conversationID,
+	)
+
+	if s.broadcast != nil {
+		s.broadcast("event.new_message", map[string]interface{}{
+			"account_id": s.accountID,
+			"message": map[string]interface{}{
+				"id":              msgID,
+				"conversation_id": conversationID,
+				"sender_id":       user.ID,
+				"sender_name":     user.Nickname,
+				"msg_type":        msgType,
+				"content":         content,
+				"is_from_self":    false,
+				"created_at":      now,
+			},
+		})
+		var displayName string
+		row := s.db.QueryRow(`SELECT display_name FROM conversations WHERE id = ?`, conversationID)
+		_ = row.Scan(&displayName)
+		var unreadCount int
+		row = s.db.QueryRow(`SELECT unread_count FROM conversations WHERE id = ?`, conversationID)
+		_ = row.Scan(&unreadCount)
+		s.broadcast("event.conversation_updated", map[string]interface{}{
+			"account_id": s.accountID,
+			"conversation": map[string]interface{}{
+				"id": conversationID, "display_name": displayName,
+				"last_message": content, "last_message_at": now, "unread_count": unreadCount,
+			},
+		})
 	}
 }
 
