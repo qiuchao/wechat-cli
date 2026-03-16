@@ -98,11 +98,31 @@ func InitAccountDB(db *sql.DB) error {
 		download_status TEXT DEFAULT 'pending',
 		created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 	);
+
+	CREATE TABLE IF NOT EXISTS friend_requests (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		from_id TEXT NOT NULL,
+		from_name TEXT,
+		from_avatar TEXT,
+		hello_msg TEXT,
+		status TEXT DEFAULT 'pending',
+		created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+	);
+
+	CREATE TABLE IF NOT EXISTS auto_replies (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		pattern TEXT NOT NULL,
+		reply TEXT NOT NULL,
+		match_type TEXT DEFAULT 'keyword',
+		enabled INTEGER DEFAULT 1,
+		created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+	);
 	`
 	if _, err := db.Exec(schema); err != nil {
 		return err
 	}
-	// 迁移：为旧数据库添加 original_content 列（忽略列已存在错误）
+	// 迁移：为旧数据库添加列（忽略列已存在错误）
 	_, _ = db.Exec(`ALTER TABLE messages ADD COLUMN original_content TEXT`)
+	_, _ = db.Exec(`ALTER TABLE conversations ADD COLUMN is_muted INTEGER DEFAULT 0`)
 	return nil
 }

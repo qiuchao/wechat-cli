@@ -61,6 +61,26 @@ func (h *Handler) HandleRequest(client *Client, req *Request) *Response {
 		return h.handleSendMedia(req, "image")
 	case "message.send_file":
 		return h.handleSendMedia(req, "file")
+	case "message.retry":
+		return h.handleRetryMessage(req, client)
+	case "conversation.pin":
+		return h.handleConversationPin(req)
+	case "conversation.mute":
+		return h.handleConversationMute(req)
+	case "friend_request.list":
+		return h.handleFriendRequestList(req)
+	case "friend_request.agree":
+		return h.handleFriendRequestAgree(req)
+	case "friend_request.reject":
+		return h.handleFriendRequestReject(req)
+	case "auto_reply.list":
+		return h.handleAutoReplyList(req)
+	case "auto_reply.add":
+		return h.handleAutoReplyAdd(req)
+	case "auto_reply.delete":
+		return h.handleAutoReplyDelete(req)
+	case "auto_reply.toggle":
+		return h.handleAutoReplyToggle(req)
 	default:
 		return NewErrorResponse(req.ID, -32601, fmt.Sprintf("Method not found: %s", req.Method))
 	}
@@ -760,4 +780,295 @@ func (h *Handler) handleContactMembers(req *Request) *Response {
 		members = []member{}
 	}
 	return NewResponse(req.ID, map[string]interface{}{"members": members})
+}
+
+// ─── 消息重发 ──────────────────────────────────────────────────────────────────
+
+func (h *Handler) handleRetryMessage(req *Request, client *Client) *Response {
+	var params struct {
+		AccountID string `json:"account_id"`
+		MessageID int64  `json:"message_id"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return NewErrorResponse(req.ID, -32602, "Invalid params: "+err.Error())
+	}
+	accDB, err := h.db.AccountDB(params.AccountID)
+	if err != nil {
+		return NewErrorResponse(req.ID, -32000, "Database error: "+err.Error())
+	}
+
+	var convID, content, msgType string
+	err = accDB.QueryRow(
+		`SELECT conversation_id, content, msg_type FROM messages WHERE id = ? AND is_from_self = 1`,
+		params.MessageID,
+	).Scan(&convID, &content, &msgType)
+	if err != nil {
+		return NewErrorResponse(req.ID, -32000, "Message not found: "+err.Error())
+	}
+
+	now := time.Now().Format(time.RFC3339)
+	_, _ = accDB.Exec(
+		`UPDATE messages SET send_status = 'sent', created_at = ? WHERE id = ?`,
+		now, params.MessageID,
+	)
+	_, _ = accDB.Exec(
+		`UPDATE conversations SET last_message = ?, last_message_at = ? WHERE id = ?`,
+		content, now, convID,
+	)
+	logger.Debug("Message retried", "msg_id", params.MessageID)
+	return NewResponse(req.ID, map[string]interface{}{"message_id": params.MessageID})
+}
+
+// ─── 会话置顶 / 静音 ──────────────────────────────────────────────────────────
+
+func (h *Handler) handleConversationPin(req *Request) *Response {
+	var params struct {
+		AccountID      string `json:"account_id"`
+		ConversationID string `json:"conversation_id"`
+		Pinned         bool   `json:"pinned"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return NewErrorResponse(req.ID, -32602, "Invalid params: "+err.Error())
+	}
+	accDB, err := h.db.AccountDB(params.AccountID)
+	if err != nil {
+		return NewErrorResponse(req.ID, -32000, "Database error: "+err.Error())
+	}
+	pinVal := 0
+	if params.Pinned {
+		pinVal = 1
+	}
+	_, _ = accDB.Exec(`UPDATE conversations SET is_pinned = ? WHERE id = ?`, pinVal, params.ConversationID)
+	return NewResponse(req.ID, map[string]interface{}{"pinned": params.Pinned})
+}
+
+func (h *Handler) handleConversationMute(req *Request) *Response {
+	var params struct {
+		AccountID      string `json:"account_id"`
+		ConversationID string `json:"conversation_id"`
+		Muted          bool   `json:"muted"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return NewErrorResponse(req.ID, -32602, "Invalid params: "+err.Error())
+	}
+	accDB, err := h.db.AccountDB(params.AccountID)
+	if err != nil {
+		return NewErrorResponse(req.ID, -32000, "Database error: "+err.Error())
+	}
+	muteVal := 0
+	if params.Muted {
+		muteVal = 1
+	}
+	_, _ = accDB.Exec(`UPDATE conversations SET is_muted = ? WHERE id = ?`, muteVal, params.ConversationID)
+	return NewResponse(req.ID, map[string]interface{}{"muted": params.Muted})
+}
+
+// ─── 好友请求 ──────────────────────────────────────────────────────────────────
+
+func (h *Handler) handleFriendRequestList(req *Request) *Response {
+	var params struct {
+		AccountID string `json:"account_id"`
+		Status    string `json:"status"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return NewErrorResponse(req.ID, -32602, "Invalid params: "+err.Error())
+	}
+	accDB, err := h.db.AccountDB(params.AccountID)
+	if err != nil {
+		return NewErrorResponse(req.ID, -32000, "Database error: "+err.Error())
+	}
+
+	query := `SELECT id, from_id, from_name, COALESCE(hello_msg,''), status, created_at FROM friend_requests`
+	args := []interface{}{}
+	if params.Status != "" {
+		query += ` WHERE status = ?`
+		args = append(args, params.Status)
+	}
+	query += ` ORDER BY created_at DESC`
+
+	rows, err := accDB.Query(query, args...)
+	if err != nil {
+		return NewErrorResponse(req.ID, -32000, "Query error: "+err.Error())
+	}
+	defer rows.Close()
+
+	type friendReq struct {
+		ID        int64  `json:"id"`
+		FromID    string `json:"from_id"`
+		FromName  string `json:"from_name"`
+		HelloMsg  string `json:"hello_msg"`
+		Status    string `json:"status"`
+		CreatedAt string `json:"created_at"`
+	}
+	var list []friendReq
+	for rows.Next() {
+		var r friendReq
+		if err := rows.Scan(&r.ID, &r.FromID, &r.FromName, &r.HelloMsg, &r.Status, &r.CreatedAt); err != nil {
+			continue
+		}
+		list = append(list, r)
+	}
+	if list == nil {
+		list = []friendReq{}
+	}
+	return NewResponse(req.ID, map[string]interface{}{"requests": list})
+}
+
+func (h *Handler) handleFriendRequestAgree(req *Request) *Response {
+	var params struct {
+		AccountID string `json:"account_id"`
+		RequestID int64  `json:"request_id"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return NewErrorResponse(req.ID, -32602, "Invalid params: "+err.Error())
+	}
+	accDB, err := h.db.AccountDB(params.AccountID)
+	if err != nil {
+		return NewErrorResponse(req.ID, -32000, "Database error: "+err.Error())
+	}
+
+	var fromID, fromName string
+	err = accDB.QueryRow(`SELECT from_id, from_name FROM friend_requests WHERE id = ?`, params.RequestID).
+		Scan(&fromID, &fromName)
+	if err != nil {
+		return NewErrorResponse(req.ID, -32000, "Request not found")
+	}
+
+	_, _ = accDB.Exec(`UPDATE friend_requests SET status = 'agreed' WHERE id = ?`, params.RequestID)
+
+	// 自动将对方加入联系人
+	now := time.Now().Format(time.RFC3339)
+	_, _ = accDB.Exec(
+		`INSERT OR IGNORE INTO contacts (id, username, nickname, type, updated_at) VALUES (?, ?, ?, 'friend', ?)`,
+		fromID, fromID, fromName, now,
+	)
+	logger.Info("Friend request agreed", "from", fromID, "name", fromName)
+	return NewResponse(req.ID, map[string]interface{}{"agreed": true, "from_id": fromID})
+}
+
+func (h *Handler) handleFriendRequestReject(req *Request) *Response {
+	var params struct {
+		AccountID string `json:"account_id"`
+		RequestID int64  `json:"request_id"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return NewErrorResponse(req.ID, -32602, "Invalid params: "+err.Error())
+	}
+	accDB, err := h.db.AccountDB(params.AccountID)
+	if err != nil {
+		return NewErrorResponse(req.ID, -32000, "Database error: "+err.Error())
+	}
+	_, _ = accDB.Exec(`UPDATE friend_requests SET status = 'rejected' WHERE id = ?`, params.RequestID)
+	return NewResponse(req.ID, map[string]interface{}{"rejected": true})
+}
+
+// ─── 自动回复 ──────────────────────────────────────────────────────────────────
+
+func (h *Handler) handleAutoReplyList(req *Request) *Response {
+	var params struct {
+		AccountID string `json:"account_id"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return NewErrorResponse(req.ID, -32602, "Invalid params: "+err.Error())
+	}
+	accDB, err := h.db.AccountDB(params.AccountID)
+	if err != nil {
+		return NewErrorResponse(req.ID, -32000, "Database error: "+err.Error())
+	}
+
+	rows, err := accDB.Query(`SELECT id, pattern, reply, match_type, enabled FROM auto_replies ORDER BY id`)
+	if err != nil {
+		return NewErrorResponse(req.ID, -32000, "Query error: "+err.Error())
+	}
+	defer rows.Close()
+
+	type rule struct {
+		ID        int64  `json:"id"`
+		Pattern   string `json:"pattern"`
+		Reply     string `json:"reply"`
+		MatchType string `json:"match_type"`
+		Enabled   bool   `json:"enabled"`
+	}
+	var list []rule
+	for rows.Next() {
+		var r rule
+		var enabled int
+		if err := rows.Scan(&r.ID, &r.Pattern, &r.Reply, &r.MatchType, &enabled); err != nil {
+			continue
+		}
+		r.Enabled = enabled == 1
+		list = append(list, r)
+	}
+	if list == nil {
+		list = []rule{}
+	}
+	return NewResponse(req.ID, map[string]interface{}{"rules": list})
+}
+
+func (h *Handler) handleAutoReplyAdd(req *Request) *Response {
+	var params struct {
+		AccountID string `json:"account_id"`
+		Pattern   string `json:"pattern"`
+		Reply     string `json:"reply"`
+		MatchType string `json:"match_type"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return NewErrorResponse(req.ID, -32602, "Invalid params: "+err.Error())
+	}
+	if params.Pattern == "" || params.Reply == "" {
+		return NewErrorResponse(req.ID, -32602, "pattern and reply are required")
+	}
+	if params.MatchType == "" {
+		params.MatchType = "keyword"
+	}
+	accDB, err := h.db.AccountDB(params.AccountID)
+	if err != nil {
+		return NewErrorResponse(req.ID, -32000, "Database error: "+err.Error())
+	}
+	result, err := accDB.Exec(
+		`INSERT INTO auto_replies (pattern, reply, match_type) VALUES (?, ?, ?)`,
+		params.Pattern, params.Reply, params.MatchType,
+	)
+	if err != nil {
+		return NewErrorResponse(req.ID, -32000, "Insert failed: "+err.Error())
+	}
+	id, _ := result.LastInsertId()
+	return NewResponse(req.ID, map[string]interface{}{"id": id})
+}
+
+func (h *Handler) handleAutoReplyDelete(req *Request) *Response {
+	var params struct {
+		AccountID string `json:"account_id"`
+		ID        int64  `json:"id"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return NewErrorResponse(req.ID, -32602, "Invalid params: "+err.Error())
+	}
+	accDB, err := h.db.AccountDB(params.AccountID)
+	if err != nil {
+		return NewErrorResponse(req.ID, -32000, "Database error: "+err.Error())
+	}
+	_, _ = accDB.Exec(`DELETE FROM auto_replies WHERE id = ?`, params.ID)
+	return NewResponse(req.ID, map[string]interface{}{"deleted": true})
+}
+
+func (h *Handler) handleAutoReplyToggle(req *Request) *Response {
+	var params struct {
+		AccountID string `json:"account_id"`
+		ID        int64  `json:"id"`
+		Enabled   bool   `json:"enabled"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return NewErrorResponse(req.ID, -32602, "Invalid params: "+err.Error())
+	}
+	accDB, err := h.db.AccountDB(params.AccountID)
+	if err != nil {
+		return NewErrorResponse(req.ID, -32000, "Database error: "+err.Error())
+	}
+	val := 0
+	if params.Enabled {
+		val = 1
+	}
+	_, _ = accDB.Exec(`UPDATE auto_replies SET enabled = ? WHERE id = ?`, val, params.ID)
+	return NewResponse(req.ID, map[string]interface{}{"enabled": params.Enabled})
 }

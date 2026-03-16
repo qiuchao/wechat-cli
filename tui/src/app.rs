@@ -11,6 +11,10 @@ pub enum ViewMode {
     Search,
     /// 转发会话选择器
     ForwardPicker,
+    /// 好友请求列表
+    FriendRequests,
+    /// 自动回复规则管理
+    AutoReply,
 }
 
 /// 好友面板焦点
@@ -72,6 +76,40 @@ pub struct Conversation {
     pub unread_count: i64,
     #[serde(default)]
     pub draft: String,
+    #[serde(default)]
+    pub is_pinned: bool,
+    #[serde(default)]
+    pub is_muted: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct FriendRequest {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default)]
+    pub from_id: String,
+    #[serde(default)]
+    pub from_name: String,
+    #[serde(default)]
+    pub hello_msg: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct AutoReplyRule {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default)]
+    pub pattern: String,
+    #[serde(default)]
+    pub reply: String,
+    #[serde(default)]
+    pub match_type: String,
+    #[serde(default)]
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -195,9 +233,23 @@ pub struct App {
     /// 桌面通知开关
     pub notifications_enabled: bool,
 
+    /// 好友请求列表
+    pub friend_requests: Vec<FriendRequest>,
+    /// 好友请求选中索引
+    pub friend_request_selected: usize,
+    /// 待处理请求数（badge）
+    pub pending_friend_requests: usize,
+
+    /// 自动回复规则
+    pub auto_reply_rules: Vec<AutoReplyRule>,
+    /// 自动回复选中索引
+    pub auto_reply_selected: usize,
+
     pub status_message: String,
     pub connected: bool,
     pub need_load_conversations: bool,
+    /// 是否需要刷新好友请求
+    pub need_load_friend_requests: bool,
 }
 
 impl App {
@@ -236,6 +288,12 @@ impl App {
             mention_filtered: Vec::new(),
             mention_selected: 0,
             notifications_enabled: true,
+            friend_requests: Vec::new(),
+            friend_request_selected: 0,
+            pending_friend_requests: 0,
+            auto_reply_rules: Vec::new(),
+            auto_reply_selected: 0,
+            need_load_friend_requests: false,
             contacts: Vec::new(),
             contact_selected: 0,
             contact_focus: ContactFocus::List,
@@ -684,11 +742,6 @@ impl App {
         }
     }
 
-    pub fn sort_conversations(&mut self) {
-        self.conversations
-            .sort_by(|a, b| b.last_message_at.cmp(&a.last_message_at));
-    }
-
     // ─── 好友面板 ─────────────────────────────────────────────────────────────
 
     pub fn open_contacts(&mut self) {
@@ -847,6 +900,109 @@ impl App {
             .get(self.selected_conversation)
             .map(|c| c.conv_type == "group")
             .unwrap_or(false)
+    }
+
+    // ─── 好友请求 ─────────────────────────────────────────────────────────────
+
+    pub fn open_friend_requests(&mut self) {
+        self.view_mode = ViewMode::FriendRequests;
+        self.friend_request_selected = 0;
+    }
+
+    pub fn close_friend_requests(&mut self) {
+        self.view_mode = ViewMode::Conversations;
+    }
+
+    pub fn friend_request_up(&mut self) {
+        if self.friend_request_selected > 0 {
+            self.friend_request_selected -= 1;
+        }
+    }
+
+    pub fn friend_request_down(&mut self) {
+        if !self.friend_requests.is_empty()
+            && self.friend_request_selected < self.friend_requests.len() - 1
+        {
+            self.friend_request_selected += 1;
+        }
+    }
+
+    pub fn selected_friend_request(&self) -> Option<&FriendRequest> {
+        self.friend_requests.get(self.friend_request_selected)
+    }
+
+    pub fn update_pending_count(&mut self) {
+        self.pending_friend_requests = self.friend_requests
+            .iter()
+            .filter(|r| r.status == "pending")
+            .count();
+    }
+
+    // ─── 自动回复 ─────────────────────────────────────────────────────────────
+
+    pub fn open_auto_reply(&mut self) {
+        self.view_mode = ViewMode::AutoReply;
+        self.auto_reply_selected = 0;
+    }
+
+    pub fn close_auto_reply(&mut self) {
+        self.view_mode = ViewMode::Conversations;
+    }
+
+    pub fn auto_reply_up(&mut self) {
+        if self.auto_reply_selected > 0 {
+            self.auto_reply_selected -= 1;
+        }
+    }
+
+    pub fn auto_reply_down(&mut self) {
+        if !self.auto_reply_rules.is_empty()
+            && self.auto_reply_selected < self.auto_reply_rules.len() - 1
+        {
+            self.auto_reply_selected += 1;
+        }
+    }
+
+    // ─── 置顶 / 静音 ──────────────────────────────────────────────────────────
+
+    pub fn toggle_pin_current(&mut self) -> Option<(String, bool)> {
+        let conv = self.conversations.get_mut(self.selected_conversation)?;
+        conv.is_pinned = !conv.is_pinned;
+        let pinned = conv.is_pinned;
+        let id = conv.id.clone();
+        self.sort_conversations();
+        // 保持选中位置
+        if let Some(pos) = self.conversations.iter().position(|c| c.id == id) {
+            self.selected_conversation = pos;
+        }
+        Some((id, pinned))
+    }
+
+    pub fn toggle_mute_current(&mut self) -> Option<(String, bool)> {
+        let conv = self.conversations.get_mut(self.selected_conversation)?;
+        conv.is_muted = !conv.is_muted;
+        Some((conv.id.clone(), conv.is_muted))
+    }
+
+    pub fn sort_conversations(&mut self) {
+        let selected_id = self.conversations
+            .get(self.selected_conversation)
+            .map(|c| c.id.clone());
+
+        self.conversations.sort_by(|a, b| {
+            // 置顶优先
+            match (a.is_pinned, b.is_pinned) {
+                (true, false) => std::cmp::Ordering::Less,
+                (false, true) => std::cmp::Ordering::Greater,
+                _ => b.last_message_at.cmp(&a.last_message_at),
+            }
+        });
+
+        if let Some(id) = selected_id {
+            if let Some(pos) = self.conversations.iter().position(|c| c.id == id) {
+                self.selected_conversation = pos;
+            }
+        }
     }
 }
 

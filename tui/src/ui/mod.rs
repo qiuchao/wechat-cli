@@ -1,11 +1,13 @@
 mod chat;
 mod contacts;
 mod conversations;
+mod friend_requests;
+mod auto_reply;
 
 use crate::app::{App, ContactFocus, FocusPane, InputMode, MessageAction, ViewMode};
 use crate::theme::Theme;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
 use ratatui::Frame;
@@ -34,11 +36,14 @@ pub fn render(frame: &mut Frame, app: &App, theme: &Theme) {
         .constraints([Constraint::Percentage(30), Constraint::Percentage(70)])
         .split(outer[1]);
 
-    if app.view_mode == ViewMode::Contacts {
-        contacts::render(frame, outer[1], app, theme);
-    } else {
-        conversations::render(frame, content[0], app, theme);
-        chat::render(frame, content[1], app, theme);
+    match app.view_mode {
+        ViewMode::Contacts => contacts::render(frame, outer[1], app, theme),
+        ViewMode::FriendRequests => friend_requests::render(frame, outer[1], app, theme),
+        ViewMode::AutoReply => auto_reply::render(frame, outer[1], app, theme),
+        _ => {
+            conversations::render(frame, content[0], app, theme);
+            chat::render(frame, content[1], app, theme);
+        }
     }
 
     render_status_bar(frame, outer[2], app, theme);
@@ -100,6 +105,16 @@ fn render_title_bar(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         Span::styled(" 👥 好友 ", Style::default().fg(theme.dim))
     };
 
+    // 好友请求 badge
+    let req_badge = if app.pending_friend_requests > 0 {
+        Span::styled(
+            format!(" 🔔{} ", app.pending_friend_requests),
+            Style::default().fg(Color::Rgb(243, 139, 168)).add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::styled("", Style::default())
+    };
+
     let line = Line::from(vec![
         Span::styled(" WeChat ", Style::default().fg(theme.title).add_modifier(Modifier::BOLD)),
         Span::styled("│ ", Style::default().fg(theme.border)),
@@ -107,9 +122,10 @@ fn render_title_bar(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         Span::styled(" ", Style::default()),
         tab_contacts,
         Span::styled("  │ ", Style::default().fg(theme.border)),
+        req_badge,
         Span::styled(format!("{} ", status_icon), Style::default().fg(status_color)),
         Span::styled(account_label.to_string(), Style::default().fg(theme.fg)),
-        Span::styled("  F2 切换", Style::default().fg(theme.dim)),
+        Span::styled("  F2 好友  F3 请求", Style::default().fg(theme.dim)),
     ]);
 
     frame.render_widget(
@@ -125,13 +141,17 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     };
     let hints = match (&app.view_mode, &app.input_mode, &app.focus_pane, &app.message_action) {
         (ViewMode::Contacts, _, _, _) => contact_hint,
+        (ViewMode::FriendRequests, _, _, _) =>
+            "j/k 导航 │ a 同意 │ d 拒绝 │ F3/Esc 返回",
+        (ViewMode::AutoReply, _, _, _) =>
+            "j/k 导航 │ Space 启用/禁用 │ d 删除 │ Esc 返回",
         (ViewMode::Conversations, _, _, _) =>
-            "? 帮助 │ j/k 导航 │ Enter 打开 │ / 搜索 │ F2 好友 │ q 退出",
+            "j/k 导航 │ Enter 打开 │ P 置顶 │ M 静音 │ F2 好友 │ F3 请求 │ / 搜索 │ q 退出",
         (ViewMode::Chat, InputMode::Normal, FocusPane::ConversationList, _) =>
-            "Tab 切换面板 │ j/k 导航 │ Enter 打开 │ F2 好友 │ Esc 返回",
+            "Tab 切换面板 │ P 置顶 │ M 静音 │ F2 好友 │ Esc 返回",
         (ViewMode::Chat, InputMode::Normal, FocusPane::MessageList, MessageAction::None)
             if app.selected_message.is_some() =>
-            "Tab 切换 │ j/k 选消息 │ Enter 菜单 │ Esc 取消选中",
+            "j/k 选消息 │ Enter 菜单 │ o 打开 │ r 重试 │ Esc 取消选中",
         (ViewMode::Chat, InputMode::Normal, FocusPane::MessageList, MessageAction::Menu(_)) =>
             "j/k 移动 │ Enter 确认 │ Esc 关闭菜单",
         (ViewMode::Chat, InputMode::Normal, FocusPane::MessageList, _) =>
@@ -344,6 +364,7 @@ fn render_help(frame: &mut Frame, area: Rect, theme: &Theme) {
             Style::default().fg(theme.title).add_modifier(Modifier::BOLD),
         )),
         Line::from("  F2          会话 ↔ 好友列表切换"),
+        Line::from("  F3          好友请求列表"),
         Line::from("  q / Ctrl+C  退出程序"),
         Line::from(""),
         Line::from(Span::styled(
@@ -353,6 +374,8 @@ fn render_help(frame: &mut Frame, area: Rect, theme: &Theme) {
         Line::from("  j / ↓       下一个会话"),
         Line::from("  k / ↑       上一个会话"),
         Line::from("  Enter       打开会话（自动保存草稿）"),
+        Line::from("  P           置顶/取消置顶"),
+        Line::from("  M           静音/取消静音"),
         Line::from("  /           全局搜索消息"),
         Line::from(""),
         Line::from(Span::styled(
@@ -415,9 +438,13 @@ fn render_help(frame: &mut Frame, area: Rect, theme: &Theme) {
         Line::from("  /export html   导出聊天记录（HTML）"),
         Line::from("  /sendimg <路径> 发送图片"),
         Line::from("  /sendfile <路径> 发送文件"),
-        Line::from("  /notify on|off  开关桌面通知"),
-        Line::from("  /logout        登出"),
-        Line::from("  /help          显示帮助"),
+        Line::from("  /notify on|off          开关桌面通知"),
+        Line::from("  /requests               好友请求列表"),
+        Line::from("  /autoreply list         自动回复规则列表"),
+        Line::from("  /autoreply add <词> <回> 添加规则"),
+        Line::from("  /autoreply del <id>     删除规则"),
+        Line::from("  /logout                 登出"),
+        Line::from("  /help                   显示帮助"),
         Line::from(""),
         Line::from(Span::styled(
             "按任意键关闭",

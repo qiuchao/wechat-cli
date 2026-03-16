@@ -69,14 +69,51 @@ func (s *MessageSimulator) run() {
 			return
 		case <-ticker.C:
 			count++
-			// 每 5 条普通消息穿插 1 条系统/拍一拍消息
-			if count%5 == 0 {
+			// 每 10 条触发一次好友请求
+			if count%10 == 0 {
+				s.sendFriendRequest(rng)
+			} else if count%5 == 0 {
 				s.sendSpecialMessage(rng)
 			} else {
 				s.sendRandomMessage(rng)
 			}
 		}
 	}
+}
+
+func (s *MessageSimulator) sendFriendRequest(rng *rand.Rand) {
+	// 模拟一个陌生人发来加好友请求
+	strangers := []struct{ id, name, msg string }{
+		{"stranger_001", "陌生人小A", "你好，我是通过群聊认识你的"},
+		{"stranger_002", "新朋友B", "Hi，我们有共同好友"},
+		{"stranger_003", "路人甲", "加个好友吧"},
+		{"stranger_004", "同城用户", "附近的人，交个朋友"},
+	}
+	s2 := strangers[rng.Intn(len(strangers))]
+	now := time.Now().Format(time.RFC3339)
+
+	result, err := s.db.Exec(
+		`INSERT INTO friend_requests (from_id, from_name, hello_msg, status, created_at) VALUES (?, ?, ?, 'pending', ?)`,
+		s2.id, s2.name, s2.msg, now,
+	)
+	if err != nil {
+		return
+	}
+	reqID, _ := result.LastInsertId()
+
+	if s.broadcast != nil {
+		s.broadcast("event.friend_request", map[string]interface{}{
+			"account_id": s.accountID,
+			"request": map[string]interface{}{
+				"id":        reqID,
+				"from_id":   s2.id,
+				"from_name": s2.name,
+				"hello_msg": s2.msg,
+				"status":    "pending",
+			},
+		})
+	}
+	logger.Debug("Simulator: friend request from", "name", s2.name)
 }
 
 func (s *MessageSimulator) sendSpecialMessage(rng *rand.Rand) {

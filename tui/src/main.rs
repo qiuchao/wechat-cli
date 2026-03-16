@@ -6,8 +6,8 @@ mod theme;
 mod ui;
 
 use app::{
-    App, Contact, ContactFocus, Conversation, FocusPane, InputMode, MentionState, Message,
-    MessageAction, SendStatus, ViewMode,
+    App, AutoReplyRule, Contact, ContactFocus, Conversation, FocusPane, FriendRequest,
+    InputMode, MentionState, Message, MessageAction, SendStatus, ViewMode,
 };
 use std::fs;
 use config::TuiConfig;
@@ -283,6 +283,14 @@ async fn handle_key(
             handle_key_contacts(app, code, modifiers, conn).await;
             return;
         }
+        ViewMode::FriendRequests => {
+            handle_key_friend_requests(app, code, conn).await;
+            return;
+        }
+        ViewMode::AutoReply => {
+            handle_key_auto_reply(app, code, modifiers, conn).await;
+            return;
+        }
         _ => {}
     }
 
@@ -348,9 +356,23 @@ async fn handle_key_conv_list(
         KeyCode::Char('/') => {
             app.open_search(false);
         }
-        // F2 或 Ctrl+F 打开好友列表
-        KeyCode::F(2) => {
-            app.open_contacts();
+        KeyCode::F(2) => app.open_contacts(),
+        // F3：好友请求
+        KeyCode::F(3) => {
+            load_friend_requests(app, conn).await;
+            app.open_friend_requests();
+        }
+        // P：置顶/取消置顶
+        KeyCode::Char('P') => {
+            if let Some((id, pinned)) = app.toggle_pin_current() {
+                pin_conversation(app, &id, pinned, conn).await;
+            }
+        }
+        // M：静音/取消静音
+        KeyCode::Char('M') => {
+            if let Some((id, muted)) = app.toggle_mute_current() {
+                mute_conversation(app, &id, muted, conn).await;
+            }
         }
         KeyCode::Enter => {
             save_current_draft(app, conn).await;
@@ -444,6 +466,8 @@ async fn open_contact_chat(app: &mut App, conn: Option<&DaemonConnection>) {
             last_message_at: String::new(),
             unread_count: 0,
             draft: String::new(),
+            is_pinned: false,
+            is_muted: false,
         };
         app.conversations.insert(0, new_conv);
         app.selected_conversation = 0;
@@ -496,6 +520,8 @@ async fn handle_key_msg_list(
         KeyCode::Char('o') => open_media(app),
         // p：播放语音
         KeyCode::Char('p') => play_voice(app),
+        // r：重试失败消息
+        KeyCode::Char('r') => retry_message(app, conn).await,
         KeyCode::Char('?') => app.show_help = true,
         _ => {}
     }
@@ -669,6 +695,44 @@ async fn handle_key_forward(
     }
 }
 
+async fn handle_key_friend_requests(
+    app: &mut App,
+    code: KeyCode,
+    conn: Option<&DaemonConnection>,
+) {
+    match code {
+        KeyCode::Esc | KeyCode::F(3) => app.close_friend_requests(),
+        KeyCode::Char('k') | KeyCode::Up => app.friend_request_up(),
+        KeyCode::Char('j') | KeyCode::Down => app.friend_request_down(),
+        // a：同意
+        KeyCode::Char('a') => agree_friend_request(app, conn).await,
+        // d：拒绝
+        KeyCode::Char('d') => reject_friend_request(app, conn).await,
+        KeyCode::Char('?') => app.show_help = true,
+        _ => {}
+    }
+}
+
+async fn handle_key_auto_reply(
+    app: &mut App,
+    code: KeyCode,
+    modifiers: KeyModifiers,
+    conn: Option<&DaemonConnection>,
+) {
+    match code {
+        KeyCode::Esc => app.close_auto_reply(),
+        KeyCode::Char('k') | KeyCode::Up => app.auto_reply_up(),
+        KeyCode::Char('j') | KeyCode::Down => app.auto_reply_down(),
+        // Space / Enter：开关当前规则
+        KeyCode::Char(' ') | KeyCode::Enter => toggle_auto_reply(app, conn).await,
+        // d：删除当前规则
+        KeyCode::Char('d') if modifiers == KeyModifiers::NONE => {
+            delete_auto_reply(app, conn).await;
+        }
+        _ => {}
+    }
+}
+
 // ─── 命令执行 ──────────────────────────────────────────────────────────────────
 
 async fn execute_command(
@@ -741,6 +805,52 @@ async fn execute_command(
                 _ => {
                     app.notifications_enabled = true;
                     app.status_message = "桌面通知已开启".to_string();
+                }
+            }
+        }
+        // /requests：打开好友请求面板
+        "requests" | "req" => {
+            load_friend_requests(app, conn).await;
+            app.open_friend_requests();
+        }
+        // /autoreply list|add <pattern> <reply>|del <id>
+        "autoreply" | "ar" => {
+            let sub_parts: Vec<&str> = arg.splitn(3, ' ').collect();
+            match sub_parts.first().copied().unwrap_or("list") {
+                "list" | "" => {
+                    load_auto_replies(app, conn).await;
+                    app.open_auto_reply();
+                }
+                "add" => {
+                    if sub_parts.len() >= 3 {
+                        let pattern = sub_parts[1];
+                        let reply = sub_parts[2];
+                        add_auto_reply(app, pattern, reply, conn).await;
+                    } else if sub_parts.len() == 2 {
+                        // /autoreply add pattern reply 合在一起用空格分隔
+                        let rest = sub_parts[1];
+                        if let Some(mid) = rest.find(' ') {
+                            let pattern = &rest[..mid];
+                            let reply = &rest[mid+1..];
+                            add_auto_reply(app, pattern, reply, conn).await;
+                        } else {
+                            app.status_message = "用法: /autoreply add <关键词> <回复内容>".to_string();
+                        }
+                    } else {
+                        app.status_message = "用法: /autoreply add <关键词> <回复内容>".to_string();
+                    }
+                }
+                "del" | "delete" | "rm" => {
+                    if let Some(id_str) = sub_parts.get(1) {
+                        if let Ok(id) = id_str.parse::<i64>() {
+                            do_delete_auto_reply(app, id, conn).await;
+                        } else {
+                            app.status_message = "用法: /autoreply del <id>".to_string();
+                        }
+                    }
+                }
+                _ => {
+                    app.status_message = "用法: /autoreply [list|add|del]".to_string();
                 }
             }
         }
@@ -1228,6 +1338,227 @@ async fn load_more_messages(app: &mut App, conn: Option<&DaemonConnection>) {
     app.loading_more = false;
 }
 
+// ─── 置顶 / 静音 ───────────────────────────────────────────────────────────────
+
+async fn pin_conversation(
+    app: &mut App,
+    conv_id: &str,
+    pinned: bool,
+    conn: Option<&DaemonConnection>,
+) {
+    let (Some(c), Some(aid)) = (conn, app.account_id.as_deref()) else { return };
+    let _ = c.send_request(
+        "conversation.pin",
+        json!({"account_id": aid, "conversation_id": conv_id, "pinned": pinned}),
+    ).await;
+    app.status_message = if pinned { "已置顶".to_string() } else { "已取消置顶".to_string() };
+}
+
+async fn mute_conversation(
+    app: &mut App,
+    conv_id: &str,
+    muted: bool,
+    conn: Option<&DaemonConnection>,
+) {
+    let (Some(c), Some(aid)) = (conn, app.account_id.as_deref()) else { return };
+    let _ = c.send_request(
+        "conversation.mute",
+        json!({"account_id": aid, "conversation_id": conv_id, "muted": muted}),
+    ).await;
+    app.status_message = if muted { "已静音".to_string() } else { "已取消静音".to_string() };
+}
+
+// ─── 消息重试 ──────────────────────────────────────────────────────────────────
+
+async fn retry_message(app: &mut App, conn: Option<&DaemonConnection>) {
+    let Some(idx) = app.selected_message else {
+        app.status_message = "请先选中一条失败消息".to_string();
+        return;
+    };
+    let (msg_id, conv_id, content) = match app.messages.get(idx) {
+        Some(m) if m.send_status == Some(SendStatus::Failed) => {
+            (m.id, m.conversation_id.clone(), m.content.clone())
+        }
+        Some(_) => {
+            app.status_message = "该消息未失败，无需重试".to_string();
+            return;
+        }
+        None => return,
+    };
+
+    let (Some(c), Some(aid)) = (conn, app.account_id.as_deref()) else { return };
+
+    // 先更新本地状态
+    if let Some(m) = app.messages.get_mut(idx) {
+        m.send_status = Some(SendStatus::Sending);
+    }
+
+    match c.send_request(
+        "message.retry",
+        json!({"account_id": aid, "message_id": msg_id}),
+    ).await {
+        Ok(_) => {
+            if let Some(m) = app.messages.get_mut(idx) {
+                m.send_status = Some(SendStatus::Sent);
+            }
+            app.status_message = "重发成功".to_string();
+        }
+        Err(_) => {
+            // 失败时重发整条内容
+            if let Some(m) = app.messages.get_mut(idx) {
+                m.send_status = Some(SendStatus::Failed);
+            }
+            let _ = c.send_request(
+                "message.send_text",
+                json!({"account_id": aid, "conversation_id": conv_id, "content": content}),
+            ).await;
+            app.status_message = "已重新发送".to_string();
+        }
+    }
+}
+
+// ─── 好友请求 ──────────────────────────────────────────────────────────────────
+
+async fn load_friend_requests(app: &mut App, conn: Option<&DaemonConnection>) {
+    let (Some(c), Some(aid)) = (conn, app.account_id.as_deref()) else { return };
+    if let Ok(result) = c.send_request(
+        "friend_request.list",
+        json!({"account_id": aid}),
+    ).await {
+        if let Some(reqs) = result.get("requests") {
+            if let Ok(list) = serde_json::from_value::<Vec<FriendRequest>>(reqs.clone()) {
+                app.friend_requests = list;
+                app.update_pending_count();
+            }
+        }
+    }
+}
+
+async fn agree_friend_request(app: &mut App, conn: Option<&DaemonConnection>) {
+    let req_id = match app.selected_friend_request().map(|r| r.id) {
+        Some(id) => id,
+        None => return,
+    };
+    let from_name = app.selected_friend_request()
+        .map(|r| r.from_name.clone())
+        .unwrap_or_default();
+
+    let (Some(c), Some(aid)) = (conn, app.account_id.clone()) else { return };
+    match c.send_request(
+        "friend_request.agree",
+        json!({"account_id": aid, "request_id": req_id}),
+    ).await {
+        Ok(_) => {
+            if let Some(r) = app.friend_requests.get_mut(app.friend_request_selected) {
+                r.status = "agreed".to_string();
+            }
+            app.update_pending_count();
+            app.status_message = format!("已同意 {} 的好友请求", from_name);
+            // 刷新联系人
+            if let Ok(result) = c.send_request("contact.list", json!({"account_id": aid})).await {
+                if let Some(contacts) = result.get("contacts") {
+                    if let Ok(list) = serde_json::from_value::<Vec<Contact>>(contacts.clone()) {
+                        app.contacts = list;
+                        app.rebuild_contact_filter();
+                    }
+                }
+            }
+        }
+        Err(e) => app.status_message = format!("操作失败: {}", e),
+    }
+}
+
+async fn reject_friend_request(app: &mut App, conn: Option<&DaemonConnection>) {
+    let req_id = match app.selected_friend_request().map(|r| r.id) {
+        Some(id) => id,
+        None => return,
+    };
+    let from_name = app.selected_friend_request()
+        .map(|r| r.from_name.clone())
+        .unwrap_or_default();
+
+    let (Some(c), Some(aid)) = (conn, app.account_id.as_deref()) else { return };
+    match c.send_request(
+        "friend_request.reject",
+        json!({"account_id": aid, "request_id": req_id}),
+    ).await {
+        Ok(_) => {
+            if let Some(r) = app.friend_requests.get_mut(app.friend_request_selected) {
+                r.status = "rejected".to_string();
+            }
+            app.update_pending_count();
+            app.status_message = format!("已拒绝 {} 的好友请求", from_name);
+        }
+        Err(e) => app.status_message = format!("操作失败: {}", e),
+    }
+}
+
+// ─── 自动回复 ──────────────────────────────────────────────────────────────────
+
+async fn load_auto_replies(app: &mut App, conn: Option<&DaemonConnection>) {
+    let (Some(c), Some(aid)) = (conn, app.account_id.as_deref()) else { return };
+    if let Ok(result) = c.send_request("auto_reply.list", json!({"account_id": aid})).await {
+        if let Some(rules) = result.get("rules") {
+            if let Ok(list) = serde_json::from_value::<Vec<AutoReplyRule>>(rules.clone()) {
+                app.auto_reply_rules = list;
+            }
+        }
+    }
+}
+
+async fn add_auto_reply(
+    app: &mut App,
+    pattern: &str,
+    reply: &str,
+    conn: Option<&DaemonConnection>,
+) {
+    let (Some(c), Some(aid)) = (conn, app.account_id.as_deref()) else { return };
+    match c.send_request(
+        "auto_reply.add",
+        json!({"account_id": aid, "pattern": pattern, "reply": reply}),
+    ).await {
+        Ok(_) => {
+            app.status_message = format!("已添加规则: {} → {}", pattern, reply);
+            load_auto_replies(app, conn).await;
+        }
+        Err(e) => app.status_message = format!("添加失败: {}", e),
+    }
+}
+
+async fn toggle_auto_reply(app: &mut App, conn: Option<&DaemonConnection>) {
+    let (rule_id, enabled) = match app.auto_reply_rules.get(app.auto_reply_selected) {
+        Some(r) => (r.id, !r.enabled),
+        None => return,
+    };
+    let (Some(c), Some(aid)) = (conn, app.account_id.as_deref()) else { return };
+    let _ = c.send_request(
+        "auto_reply.toggle",
+        json!({"account_id": aid, "id": rule_id, "enabled": enabled}),
+    ).await;
+    if let Some(r) = app.auto_reply_rules.get_mut(app.auto_reply_selected) {
+        r.enabled = enabled;
+    }
+    app.status_message = if enabled { "规则已启用".to_string() } else { "规则已禁用".to_string() };
+}
+
+async fn delete_auto_reply(app: &mut App, conn: Option<&DaemonConnection>) {
+    let rule_id = match app.auto_reply_rules.get(app.auto_reply_selected).map(|r| r.id) {
+        Some(id) => id,
+        None => return,
+    };
+    do_delete_auto_reply(app, rule_id, conn).await;
+}
+
+async fn do_delete_auto_reply(app: &mut App, id: i64, conn: Option<&DaemonConnection>) {
+    let (Some(c), Some(aid)) = (conn, app.account_id.as_deref()) else { return };
+    let _ = c.send_request("auto_reply.delete", json!({"account_id": aid, "id": id})).await;
+    app.auto_reply_rules.retain(|r| r.id != id);
+    if app.auto_reply_selected >= app.auto_reply_rules.len() && app.auto_reply_selected > 0 {
+        app.auto_reply_selected -= 1;
+    }
+    app.status_message = format!("已删除规则 #{}", id);
+}
+
 /// 打开媒体文件（图片/视频/文件）
 fn open_media(app: &mut App) {
     let Some(idx) = app.selected_message else {
@@ -1402,7 +1733,11 @@ fn handle_daemon_event(app: &mut App, method: &str, params: serde_json::Value) {
                             .as_deref()
                             .map(|id| id == msg.conversation_id)
                             .unwrap_or(false);
-                        if !is_current {
+                        let is_muted = app.conversations.iter()
+                            .find(|c| c.id == msg.conversation_id)
+                            .map(|c| c.is_muted)
+                            .unwrap_or(false);
+                        if !is_current && !is_muted {
                             let conv_name = app
                                 .conversations
                                 .iter()
@@ -1444,6 +1779,18 @@ fn handle_daemon_event(app: &mut App, method: &str, params: serde_json::Value) {
                     serde_json::from_value::<Conversation>(conv_val.clone())
                 {
                     app.handle_conversation_updated(conv);
+                }
+            }
+        }
+        "event.friend_request" => {
+            if let Some(req_val) = params.get("request") {
+                if let Ok(req) = serde_json::from_value::<FriendRequest>(req_val.clone()) {
+                    let name = req.from_name.clone();
+                    app.friend_requests.insert(0, req);
+                    app.update_pending_count();
+                    let msg = format!("{} 请求加你为好友（F3 查看）", name);
+                    send_desktop_notification("新好友请求", &msg);
+                    app.status_message = msg;
                 }
             }
         }
