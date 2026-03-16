@@ -6,8 +6,8 @@ mod theme;
 mod ui;
 
 use app::{
-    App, Conversation, FocusPane, InputMode, Message, MessageAction, SendStatus,
-    ViewMode,
+    App, Contact, ContactFocus, Conversation, FocusPane, InputMode, Message, MessageAction,
+    SendStatus, ViewMode,
 };
 use std::fs;
 use config::TuiConfig;
@@ -167,6 +167,21 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     app.status_message = "就绪".to_string();
                 }
             }
+
+            // 加载联系人
+            if let Ok(result) = c
+                .send_request("contact.list", json!({"account_id": aid}))
+                .await
+            {
+                if let Some(contacts) = result.get("contacts") {
+                    if let Ok(list) =
+                        serde_json::from_value::<Vec<Contact>>(contacts.clone())
+                    {
+                        app.contacts = list;
+                        app.rebuild_contact_filter();
+                    }
+                }
+            }
         }
     }
 
@@ -219,6 +234,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                 }
                             }
+                            // 同步刷新联系人
+                            if let Ok(r) = c
+                                .send_request("contact.list", json!({"account_id": aid}))
+                                .await
+                            {
+                                if let Some(contacts) = r.get("contacts") {
+                                    if let Ok(list) =
+                                        serde_json::from_value::<Vec<Contact>>(contacts.clone())
+                                    {
+                                        app.contacts = list;
+                                        app.rebuild_contact_filter();
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -248,6 +277,10 @@ async fn handle_key(
         }
         ViewMode::ForwardPicker => {
             handle_key_forward(app, code, conn).await;
+            return;
+        }
+        ViewMode::Contacts => {
+            handle_key_contacts(app, code, modifiers, conn).await;
             return;
         }
         _ => {}
@@ -315,6 +348,10 @@ async fn handle_key_conv_list(
         KeyCode::Char('/') => {
             app.open_search(false);
         }
+        // F2 或 Ctrl+F 打开好友列表
+        KeyCode::F(2) => {
+            app.open_contacts();
+        }
         KeyCode::Enter => {
             save_current_draft(app, conn).await;
             app.open_conversation();
@@ -323,6 +360,99 @@ async fn handle_key_conv_list(
         }
         _ => {}
     }
+}
+
+async fn handle_key_contacts(
+    app: &mut App,
+    code: KeyCode,
+    modifiers: KeyModifiers,
+    conn: Option<&DaemonConnection>,
+) {
+    // 过滤模式（contact_focus == List，输入字符过滤）
+    match (&app.contact_focus.clone(), code) {
+        // Tab：在列表和详情之间切换焦点
+        (_, KeyCode::Tab) | (_, KeyCode::BackTab) => {
+            app.contact_focus = match app.contact_focus {
+                ContactFocus::List => ContactFocus::Detail,
+                ContactFocus::Detail => ContactFocus::List,
+            };
+        }
+        // Esc：退出好友面板
+        (_, KeyCode::Esc) | (_, KeyCode::F(2)) => {
+            app.close_contacts();
+        }
+        // 列表焦点下的导航
+        (ContactFocus::List, KeyCode::Char('j')) | (ContactFocus::List, KeyCode::Down) => {
+            app.contact_move_down();
+        }
+        (ContactFocus::List, KeyCode::Char('k')) | (ContactFocus::List, KeyCode::Up) => {
+            app.contact_move_up();
+        }
+        // Enter / i：发起与该好友的会话
+        (_, KeyCode::Enter) | (ContactFocus::Detail, KeyCode::Char('i')) => {
+            open_contact_chat(app, conn).await;
+        }
+        // Backspace：删除过滤词
+        (ContactFocus::List, KeyCode::Backspace) => {
+            app.contact_filter_pop();
+        }
+        // Ctrl+U：清空过滤词
+        (ContactFocus::List, KeyCode::Char('u'))
+            if modifiers.contains(KeyModifiers::CONTROL) =>
+        {
+            app.contact_filter.clear();
+            app.rebuild_contact_filter();
+        }
+        // 普通字符：过滤
+        (ContactFocus::List, KeyCode::Char(c)) => {
+            app.contact_filter_push(c);
+        }
+        _ => {}
+    }
+}
+
+/// 打开与选中好友的会话（如果会话不存在则先创建）
+async fn open_contact_chat(app: &mut App, conn: Option<&DaemonConnection>) {
+    let contact_id = match app.selected_contact().map(|c| c.id.clone()) {
+        Some(id) => id,
+        None => return,
+    };
+    let contact_name = app
+        .selected_contact()
+        .map(|c| {
+            if !c.remark_name.is_empty() {
+                c.remark_name.clone()
+            } else {
+                c.nickname.clone()
+            }
+        })
+        .unwrap_or_default();
+
+    // 关闭好友面板，返回会话列表视图
+    app.close_contacts();
+
+    // 在会话列表里找有没有该联系人对应的会话
+    if let Some(pos) = app.conversations.iter().position(|c| c.id == contact_id) {
+        app.selected_conversation = pos;
+    } else {
+        // 没有会话记录：创建一个本地空 conversation 并置顶
+        let new_conv = Conversation {
+            id: contact_id.clone(),
+            display_name: contact_name.clone(),
+            conv_type: "private".to_string(),
+            last_message: String::new(),
+            last_message_at: String::new(),
+            unread_count: 0,
+            draft: String::new(),
+        };
+        app.conversations.insert(0, new_conv);
+        app.selected_conversation = 0;
+    }
+
+    save_current_draft(app, conn).await;
+    app.open_conversation();
+    load_messages(app, conn).await;
+    mark_read(app, conn).await;
 }
 
 async fn handle_key_msg_list(

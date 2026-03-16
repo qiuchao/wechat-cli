@@ -1,0 +1,238 @@
+use crate::app::{App, Contact, ContactFocus};
+use crate::theme::Theme;
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
+use ratatui::Frame;
+use unicode_width::UnicodeWidthStr;
+
+pub fn render(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    let layout = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(30), Constraint::Percentage(70)])
+        .split(area);
+
+    render_contact_list(frame, layout[0], app, theme);
+    render_contact_detail(frame, layout[1], app, theme);
+}
+
+fn render_contact_list(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    let focused = app.contact_focus == ContactFocus::List;
+    let border_color = if focused { theme.title } else { theme.border };
+
+    // 有过滤词时在标题显示
+    let title = if app.contact_filter.is_empty() {
+        format!(" 好友 ({}) ", app.contact_filtered.len())
+    } else {
+        format!(" 好友 ({}) 🔍{} ", app.contact_filtered.len(), app.contact_filter)
+    };
+
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(border_color))
+        .style(Style::default().bg(theme.bg).fg(theme.fg));
+
+    if app.contacts.is_empty() {
+        frame.render_widget(
+            Paragraph::new("暂无好友")
+                .block(block)
+                .style(Style::default().fg(theme.dim))
+                .alignment(Alignment::Center),
+            area,
+        );
+        return;
+    }
+
+    let inner_width = area.width.saturating_sub(4) as usize;
+    let items: Vec<ListItem> = app
+        .contact_filtered
+        .iter()
+        .map(|&idx| {
+            let c = &app.contacts[idx];
+            make_contact_item(c, inner_width, theme)
+        })
+        .collect();
+
+    if items.is_empty() {
+        frame.render_widget(
+            Paragraph::new("没有匹配的好友")
+                .block(block)
+                .style(Style::default().fg(theme.dim))
+                .alignment(Alignment::Center),
+            area,
+        );
+        return;
+    }
+
+    let list = List::new(items)
+        .block(block)
+        .highlight_style(Style::default().bg(theme.selected_bg))
+        .highlight_symbol("▸ ");
+
+    let mut state = ListState::default();
+    state.select(Some(app.contact_selected));
+
+    frame.render_stateful_widget(list, area, &mut state);
+
+    // 过滤输入提示行（底部内嵌）
+    if focused {
+        let hint = if app.contact_filter.is_empty() {
+            " 输入字母快速筛选...".to_string()
+        } else {
+            format!(" 筛选: {}█", app.contact_filter)
+        };
+        let hint_area = Rect {
+            x: area.x + 1,
+            y: area.y + area.height.saturating_sub(2),
+            width: area.width.saturating_sub(2),
+            height: 1,
+        };
+        frame.render_widget(
+            Paragraph::new(Span::styled(hint, Style::default().fg(theme.dim))),
+            hint_area,
+        );
+    }
+}
+
+fn make_contact_item(c: &Contact, width: usize, theme: &Theme) -> ListItem<'static> {
+    let display_name = if !c.remark_name.is_empty() {
+        c.remark_name.clone()
+    } else {
+        c.nickname.clone()
+    };
+    let name_w = UnicodeWidthStr::width(display_name.as_str());
+
+    let type_badge = match c.contact_type.as_str() {
+        "group" => " [群]",
+        _ => "",
+    };
+    let right = type_badge;
+    let pad = width.saturating_sub(name_w + right.len());
+
+    let line = Line::from(vec![
+        Span::styled(
+            display_name,
+            Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" ".repeat(pad)),
+        Span::styled(right.to_string(), Style::default().fg(theme.dim)),
+    ]);
+
+    ListItem::new(Text::from(vec![line]))
+}
+
+fn render_contact_detail(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    let focused = app.contact_focus == ContactFocus::Detail;
+    let border_color = if focused { theme.title } else { theme.border };
+
+    let contact = match app.selected_contact() {
+        Some(c) => c,
+        None => {
+            let block = Block::default()
+                .title(" 好友详情 ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(border_color))
+                .style(Style::default().bg(theme.bg));
+            frame.render_widget(
+                Paragraph::new("← 选择好友查看详情")
+                    .block(block)
+                    .style(Style::default().fg(theme.dim))
+                    .alignment(Alignment::Center),
+                area,
+            );
+            return;
+        }
+    };
+
+    let block = Block::default()
+        .title(" 好友详情 ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(border_color))
+        .style(Style::default().bg(theme.bg).fg(theme.fg));
+
+    // 内容区域
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.height < 3 {
+        return;
+    }
+
+    // 分区：信息区 + 操作提示
+    let layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(0), Constraint::Length(3)])
+        .split(inner);
+
+    render_contact_info(frame, layout[0], contact, theme);
+    render_contact_actions(frame, layout[1], theme);
+}
+
+fn render_contact_info(frame: &mut Frame, area: Rect, c: &Contact, theme: &Theme) {
+    let display_name = if !c.remark_name.is_empty() {
+        c.remark_name.clone()
+    } else {
+        c.nickname.clone()
+    };
+
+    let mut lines = vec![
+        Line::from(""),
+        // 大名字标题
+        Line::from(vec![Span::styled(
+            format!("  {}", display_name),
+            Style::default()
+                .fg(theme.title)
+                .add_modifier(Modifier::BOLD),
+        )]),
+        Line::from(""),
+    ];
+
+    // 字段行
+    let field_style = Style::default().fg(theme.dim);
+    let value_style = Style::default().fg(theme.fg);
+
+    let fields: Vec<(&str, &str)> = vec![
+        ("昵称", &c.nickname),
+        ("备注", &c.remark_name),
+        ("微信号", &c.username),
+        ("类型", &c.contact_type),
+        ("签名", &c.signature),
+    ];
+
+    for (label, value) in &fields {
+        if value.is_empty() {
+            continue;
+        }
+        lines.push(Line::from(vec![
+            Span::styled(format!("  {:>4}  ", label), field_style),
+            Span::styled(value.to_string(), value_style),
+        ]));
+    }
+
+    frame.render_widget(Paragraph::new(Text::from(lines)), area);
+}
+
+fn render_contact_actions(frame: &mut Frame, area: Rect, theme: &Theme) {
+    let btn_block = Block::default()
+        .borders(Borders::TOP)
+        .border_style(Style::default().fg(theme.border))
+        .style(Style::default().bg(theme.bg));
+
+    let line = Line::from(vec![
+        Span::styled(
+            "  Enter ",
+            Style::default()
+                .fg(theme.title)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("发起会话", Style::default().fg(theme.fg)),
+        Span::styled("   Tab ", Style::default().fg(theme.dim)),
+        Span::styled("切换焦点", Style::default().fg(theme.dim)),
+        Span::styled("   Esc / F2 ", Style::default().fg(theme.dim)),
+        Span::styled("返回", Style::default().fg(theme.dim)),
+    ]);
+
+    frame.render_widget(Paragraph::new(line).block(btn_block), area);
+}

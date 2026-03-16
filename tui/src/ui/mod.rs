@@ -1,7 +1,8 @@
 mod chat;
+mod contacts;
 mod conversations;
 
-use crate::app::{App, FocusPane, InputMode, MessageAction, ViewMode};
+use crate::app::{App, ContactFocus, FocusPane, InputMode, MessageAction, ViewMode};
 use crate::theme::Theme;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -33,17 +34,22 @@ pub fn render(frame: &mut Frame, app: &App, theme: &Theme) {
         .constraints([Constraint::Percentage(30), Constraint::Percentage(70)])
         .split(outer[1]);
 
-    conversations::render(frame, content[0], app, theme);
-    chat::render(frame, content[1], app, theme);
+    if app.view_mode == ViewMode::Contacts {
+        contacts::render(frame, outer[1], app, theme);
+    } else {
+        conversations::render(frame, content[0], app, theme);
+        chat::render(frame, content[1], app, theme);
+    }
 
     render_status_bar(frame, outer[2], app, theme);
 
-    // 搜索、转发弹窗（最上层）
+    // 搜索、转发弹窗（最上层，好友视图下不显示）
     match &app.view_mode {
         ViewMode::Search => render_search_overlay(frame, area, app, theme),
         ViewMode::ForwardPicker => render_forward_overlay(frame, area, app, theme),
         _ => {}
     }
+    // contacts 视图独占整个 outer[1]，不需要额外弹窗
 
     // 命令输入浮层
     if app.input_mode == InputMode::Command {
@@ -68,19 +74,42 @@ fn render_title_bar(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         &app.account_status
     };
 
-    let line = Line::from(vec![
+    let is_contacts = app.view_mode == ViewMode::Contacts;
+
+    let tab_conv = if !is_contacts {
         Span::styled(
-            " WeChat TUI ",
+            " 💬 会话 ",
             Style::default()
-                .fg(theme.title)
+                .fg(theme.bg)
+                .bg(theme.title)
                 .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("│ ", Style::default().fg(theme.border)),
+        )
+    } else {
+        Span::styled(" 💬 会话 ", Style::default().fg(theme.dim))
+    };
+
+    let tab_contacts = if is_contacts {
         Span::styled(
-            format!("{} ", status_icon),
-            Style::default().fg(status_color),
-        ),
+            " 👥 好友 ",
+            Style::default()
+                .fg(theme.bg)
+                .bg(theme.title)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::styled(" 👥 好友 ", Style::default().fg(theme.dim))
+    };
+
+    let line = Line::from(vec![
+        Span::styled(" WeChat ", Style::default().fg(theme.title).add_modifier(Modifier::BOLD)),
+        Span::styled("│ ", Style::default().fg(theme.border)),
+        tab_conv,
+        Span::styled(" ", Style::default()),
+        tab_contacts,
+        Span::styled("  │ ", Style::default().fg(theme.border)),
+        Span::styled(format!("{} ", status_icon), Style::default().fg(status_color)),
         Span::styled(account_label.to_string(), Style::default().fg(theme.fg)),
+        Span::styled("  F2 切换", Style::default().fg(theme.dim)),
     ]);
 
     frame.render_widget(
@@ -90,11 +119,16 @@ fn render_title_bar(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
 }
 
 fn render_status_bar(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    let contact_hint = match &app.contact_focus {
+        ContactFocus::List => "j/k 导航 │ 输入筛选 │ Enter 发起会话 │ Tab 切换 │ F2/Esc 返回",
+        ContactFocus::Detail => "Enter 发起会话 │ Tab 切换 │ F2/Esc 返回",
+    };
     let hints = match (&app.view_mode, &app.input_mode, &app.focus_pane, &app.message_action) {
+        (ViewMode::Contacts, _, _, _) => contact_hint,
         (ViewMode::Conversations, _, _, _) =>
-            "? 帮助 │ j/k 导航 │ Enter 打开 │ / 搜索 │ q 退出",
+            "? 帮助 │ j/k 导航 │ Enter 打开 │ / 搜索 │ F2 好友 │ q 退出",
         (ViewMode::Chat, InputMode::Normal, FocusPane::ConversationList, _) =>
-            "Tab 切换面板 │ j/k 导航 │ Enter 打开 │ Esc 返回",
+            "Tab 切换面板 │ j/k 导航 │ Enter 打开 │ F2 好友 │ Esc 返回",
         (ViewMode::Chat, InputMode::Normal, FocusPane::MessageList, MessageAction::None)
             if app.selected_message.is_some() =>
             "Tab 切换 │ j/k 选消息 │ Enter 菜单 │ Esc 取消选中",
@@ -306,6 +340,13 @@ fn render_command_overlay(frame: &mut Frame, area: Rect, app: &App, theme: &Them
 fn render_help(frame: &mut Frame, area: Rect, theme: &Theme) {
     let help_text = vec![
         Line::from(Span::styled(
+            "全局导航",
+            Style::default().fg(theme.title).add_modifier(Modifier::BOLD),
+        )),
+        Line::from("  F2          会话 ↔ 好友列表切换"),
+        Line::from("  q / Ctrl+C  退出程序"),
+        Line::from(""),
+        Line::from(Span::styled(
             "会话列表",
             Style::default().fg(theme.title).add_modifier(Modifier::BOLD),
         )),
@@ -313,7 +354,17 @@ fn render_help(frame: &mut Frame, area: Rect, theme: &Theme) {
         Line::from("  k / ↑       上一个会话"),
         Line::from("  Enter       打开会话（自动保存草稿）"),
         Line::from("  /           全局搜索消息"),
-        Line::from("  q / Ctrl+C  退出程序"),
+        Line::from(""),
+        Line::from(Span::styled(
+            "好友列表",
+            Style::default().fg(theme.title).add_modifier(Modifier::BOLD),
+        )),
+        Line::from("  j/k         导航好友"),
+        Line::from("  输入字母     即时筛选好友"),
+        Line::from("  Backspace   删除筛选词"),
+        Line::from("  Tab         切换列表/详情焦点"),
+        Line::from("  Enter       发起与该好友的会话"),
+        Line::from("  F2 / Esc    返回会话界面"),
         Line::from(""),
         Line::from(Span::styled(
             "消息列表（Tab 切换焦点）",

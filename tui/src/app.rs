@@ -5,10 +5,19 @@ use unicode_width::UnicodeWidthStr;
 pub enum ViewMode {
     Conversations,
     Chat,
+    /// 好友列表
+    Contacts,
     /// 搜索模式（会话内 or 全局）
     Search,
     /// 转发会话选择器
     ForwardPicker,
+}
+
+/// 好友面板焦点
+#[derive(Debug, Clone, PartialEq)]
+pub enum ContactFocus {
+    List,
+    Detail,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -54,6 +63,24 @@ pub struct Conversation {
     pub unread_count: i64,
     #[serde(default)]
     pub draft: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct Contact {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub nickname: String,
+    #[serde(default)]
+    pub remark_name: String,
+    #[serde(default)]
+    pub avatar_url: String,
+    #[serde(rename = "type", default)]
+    pub contact_type: String,
+    #[serde(default)]
+    pub signature: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -131,6 +158,17 @@ pub struct App {
     /// 待转发的消息
     pub forward_message: Option<Message>,
 
+    /// 好友列表
+    pub contacts: Vec<Contact>,
+    /// 好友列表选中索引
+    pub contact_selected: usize,
+    /// 好友面板焦点
+    pub contact_focus: ContactFocus,
+    /// 好友列表过滤词（/ 输入）
+    pub contact_filter: String,
+    /// 过滤后的好友索引列表
+    pub contact_filtered: Vec<usize>,
+
     /// 是否还有更多历史消息可加载
     pub has_more_messages: bool,
     /// 正在加载更多消息中
@@ -172,6 +210,11 @@ impl App {
             forward_message: None,
             has_more_messages: false,
             loading_more: false,
+            contacts: Vec::new(),
+            contact_selected: 0,
+            contact_focus: ContactFocus::List,
+            contact_filter: String::new(),
+            contact_filtered: Vec::new(),
             status_message: "启动中...".to_string(),
             connected: false,
             need_load_conversations: false,
@@ -618,6 +661,76 @@ impl App {
     pub fn sort_conversations(&mut self) {
         self.conversations
             .sort_by(|a, b| b.last_message_at.cmp(&a.last_message_at));
+    }
+
+    // ─── 好友面板 ─────────────────────────────────────────────────────────────
+
+    pub fn open_contacts(&mut self) {
+        self.view_mode = ViewMode::Contacts;
+        self.contact_focus = ContactFocus::List;
+        self.contact_filter.clear();
+        self.rebuild_contact_filter();
+        if !self.contact_filtered.is_empty() {
+            self.contact_selected = 0;
+        }
+    }
+
+    pub fn close_contacts(&mut self) {
+        self.contact_filter.clear();
+        self.view_mode = ViewMode::Conversations;
+    }
+
+    pub fn rebuild_contact_filter(&mut self) {
+        let q = self.contact_filter.to_lowercase();
+        self.contact_filtered = self
+            .contacts
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                if q.is_empty() {
+                    return true;
+                }
+                c.nickname.to_lowercase().contains(&q)
+                    || c.remark_name.to_lowercase().contains(&q)
+                    || c.username.to_lowercase().contains(&q)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        // 保持选中在范围内
+        if self.contact_selected >= self.contact_filtered.len() {
+            self.contact_selected = 0;
+        }
+    }
+
+    pub fn contact_filter_push(&mut self, c: char) {
+        self.contact_filter.push(c);
+        self.rebuild_contact_filter();
+    }
+
+    pub fn contact_filter_pop(&mut self) {
+        self.contact_filter.pop();
+        self.rebuild_contact_filter();
+    }
+
+    pub fn contact_move_up(&mut self) {
+        if self.contact_selected > 0 {
+            self.contact_selected -= 1;
+        }
+    }
+
+    pub fn contact_move_down(&mut self) {
+        if !self.contact_filtered.is_empty()
+            && self.contact_selected < self.contact_filtered.len() - 1
+        {
+            self.contact_selected += 1;
+        }
+    }
+
+    /// 当前选中的好友（经过过滤映射）
+    pub fn selected_contact(&self) -> Option<&Contact> {
+        self.contact_filtered
+            .get(self.contact_selected)
+            .and_then(|&i| self.contacts.get(i))
     }
 }
 
