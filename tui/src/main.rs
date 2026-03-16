@@ -6,8 +6,8 @@ mod theme;
 mod ui;
 
 use app::{
-    App, Contact, ContactFocus, Conversation, FocusPane, InputMode, Message, MessageAction,
-    SendStatus, ViewMode,
+    App, Contact, ContactFocus, Conversation, FocusPane, InputMode, MentionState, Message,
+    MessageAction, SendStatus, ViewMode,
 };
 use std::fs;
 use config::TuiConfig;
@@ -492,6 +492,10 @@ async fn handle_key_msg_list(
         }
         KeyCode::PageDown => app.scroll_messages_down(),
         KeyCode::Enter if app.selected_message.is_some() => app.open_message_menu(),
+        // o：打开媒体文件（图片/文件/视频）
+        KeyCode::Char('o') => open_media(app),
+        // p：播放语音
+        KeyCode::Char('p') => play_voice(app),
         KeyCode::Char('?') => app.show_help = true,
         _ => {}
     }
@@ -517,13 +521,52 @@ async fn handle_key_editing(
     modifiers: KeyModifiers,
     conn: Option<&DaemonConnection>,
 ) {
+    // @提及选择器激活时，先处理选择器按键
+    if app.mention_state != MentionState::Inactive {
+        match code {
+            KeyCode::Esc => {
+                app.close_mention();
+                return;
+            }
+            KeyCode::Up | KeyCode::Char('k') if modifiers == KeyModifiers::NONE => {
+                app.mention_up();
+                return;
+            }
+            KeyCode::Down | KeyCode::Char('j') if modifiers == KeyModifiers::NONE => {
+                app.mention_down();
+                return;
+            }
+            KeyCode::Enter | KeyCode::Tab => {
+                app.confirm_mention();
+                return;
+            }
+            KeyCode::Backspace => {
+                let filter_empty = app.mention_filter().is_empty();
+                if filter_empty {
+                    // @ 后面没有字了，关闭选择器并删除 @
+                    app.close_mention();
+                    app.delete_char();
+                } else {
+                    app.mention_filter_pop();
+                    app.delete_char();
+                }
+                return;
+            }
+            KeyCode::Char(c) if modifiers == KeyModifiers::NONE => {
+                app.insert_char(c);
+                app.mention_filter_push(c);
+                return;
+            }
+            _ => {}
+        }
+    }
+
     match code {
         KeyCode::Esc => {
             app.input_mode = InputMode::Normal;
             app.cancel_reply();
         }
         KeyCode::Enter if modifiers.contains(KeyModifiers::SHIFT) => {
-            // Shift+Enter 换行
             app.insert_newline();
         }
         KeyCode::Enter => {
@@ -533,9 +576,16 @@ async fn handle_key_editing(
             }
         }
         KeyCode::Char('/') if app.input_is_empty() => {
-            // 空输入时 / 触发命令模式
             app.input_mode = InputMode::Normal;
             app.start_command();
+        }
+        // Ctrl+I：发送图片
+        KeyCode::Char('i') if modifiers.contains(KeyModifiers::CONTROL) => {
+            send_file_prompt(app, conn, "image").await;
+        }
+        // Ctrl+A：发送文件
+        KeyCode::Char('a') if modifiers.contains(KeyModifiers::CONTROL) => {
+            send_file_prompt(app, conn, "file").await;
         }
         KeyCode::Backspace => app.delete_char(),
         KeyCode::Delete => app.delete_char_forward(),
@@ -545,6 +595,11 @@ async fn handle_key_editing(
         KeyCode::End => app.cursor_end(),
         KeyCode::Char('u') if modifiers.contains(KeyModifiers::CONTROL) => {
             app.clear_input();
+        }
+        // @ 触发群成员选择器（仅群聊）
+        KeyCode::Char('@') if app.is_group_chat() => {
+            app.insert_char('@');
+            app.open_mention();
         }
         KeyCode::Char(c) => app.insert_char(c),
         _ => {}
@@ -660,8 +715,102 @@ async fn execute_command(
             app.clear_input();
             app.status_message = String::new();
         }
+        // /sendimg <path>
+        "sendimg" | "sendimage" => {
+            if arg.is_empty() {
+                app.status_message = "用法: /sendimg <图片路径>".to_string();
+            } else {
+                do_send_file(app, arg, "image", conn).await;
+            }
+        }
+        // /sendfile <path>
+        "sendfile" => {
+            if arg.is_empty() {
+                app.status_message = "用法: /sendfile <文件路径>".to_string();
+            } else {
+                do_send_file(app, arg, "file", conn).await;
+            }
+        }
+        // /notify on|off
+        "notify" => {
+            match arg {
+                "off" | "0" | "false" => {
+                    app.notifications_enabled = false;
+                    app.status_message = "桌面通知已关闭".to_string();
+                }
+                _ => {
+                    app.notifications_enabled = true;
+                    app.status_message = "桌面通知已开启".to_string();
+                }
+            }
+        }
         _ => {
             app.status_message = format!("未知命令: /{}", name);
+        }
+    }
+}
+
+async fn do_send_file(
+    app: &mut App,
+    path: &str,
+    kind: &str,
+    conn: Option<&DaemonConnection>,
+) {
+    // 检查文件是否存在
+    if !std::path::Path::new(path).exists() {
+        app.status_message = format!("文件不存在: {}", path);
+        return;
+    }
+
+    let (Some(c), Some(aid), Some(cid)) = (
+        conn,
+        app.account_id.as_deref(),
+        app.current_conversation_id.as_deref(),
+    ) else {
+        app.status_message = "请先打开一个会话".to_string();
+        return;
+    };
+
+    let method = if kind == "image" { "message.send_image" } else { "message.send_file" };
+    app.status_message = format!("正在发送{}...", if kind == "image" { "图片" } else { "文件" });
+
+    match c
+        .send_request(
+            method,
+            json!({
+                "account_id": aid,
+                "conversation_id": cid,
+                "path": path,
+            }),
+        )
+        .await
+    {
+        Ok(_) => {
+            let filename = std::path::Path::new(path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(path);
+            // 本地插入占位消息
+            let now = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%:z").to_string();
+            let placeholder = Message {
+                id: -(app.messages.len() as i64 + 1),
+                conversation_id: cid.to_string(),
+                sender_id: "mock_self".to_string(),
+                sender_name: "我".to_string(),
+                msg_type: kind.to_string(),
+                content: path.to_string(),
+                is_from_self: true,
+                is_revoked: false,
+                original_content: String::new(),
+                created_at: now,
+                send_status: Some(SendStatus::Sent),
+            };
+            app.messages.push(placeholder);
+            app.message_scroll = 0;
+            app.status_message = format!("已发送: {}", filename);
+        }
+        Err(e) => {
+            app.status_message = format!("发送失败: {}", e);
         }
     }
 }
@@ -983,6 +1132,42 @@ async fn load_messages(app: &mut App, conn: Option<&DaemonConnection>) {
             app.status_message = format!("加载消息失败: {}", e);
         }
     }
+
+    // 群聊：加载成员列表（供 @ 提及使用）
+    if app.is_group_chat() {
+        load_group_members(app, conn).await;
+    } else {
+        app.group_members.clear();
+    }
+}
+
+async fn load_group_members(app: &mut App, conn: Option<&DaemonConnection>) {
+    let (Some(c), Some(aid), Some(cid)) = (
+        conn,
+        app.account_id.as_deref(),
+        app.current_conversation_id.as_deref(),
+    ) else {
+        return;
+    };
+    if let Ok(result) = c
+        .send_request(
+            "contact.members",
+            json!({"account_id": aid, "conversation_id": cid}),
+        )
+        .await
+    {
+        if let Some(members) = result.get("members").and_then(|v| v.as_array()) {
+            app.group_members = members
+                .iter()
+                .filter_map(|m| {
+                    let id = m.get("id").and_then(|v| v.as_str())?.to_string();
+                    let name = m.get("name").and_then(|v| v.as_str())?.to_string();
+                    Some((id, name))
+                })
+                .collect();
+            app.rebuild_mention_filter();
+        }
+    }
 }
 
 async fn load_more_messages(app: &mut App, conn: Option<&DaemonConnection>) {
@@ -1041,6 +1226,81 @@ async fn load_more_messages(app: &mut App, conn: Option<&DaemonConnection>) {
         }
     }
     app.loading_more = false;
+}
+
+/// 打开媒体文件（图片/视频/文件）
+fn open_media(app: &mut App) {
+    let Some(idx) = app.selected_message else {
+        app.status_message = "请先选中一条消息（j/k 选择）".to_string();
+        return;
+    };
+    let Some(msg) = app.messages.get(idx) else { return };
+
+    let media_types = ["image", "video", "file", "voice"];
+    if !media_types.contains(&msg.msg_type.as_str()) {
+        app.status_message = "该消息不是媒体类型".to_string();
+        return;
+    }
+
+    // content 存储了文件路径或 URL
+    let path = if msg.content.is_empty() {
+        app.status_message = "媒体文件尚未下载".to_string();
+        return;
+    } else {
+        msg.content.clone()
+    };
+
+    let open_cmd = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    match std::process::Command::new(open_cmd).arg(&path).spawn() {
+        Ok(_) => app.status_message = format!("已打开: {}", path),
+        Err(e) => app.status_message = format!("打开失败: {}", e),
+    }
+}
+
+/// 播放语音消息
+fn play_voice(app: &mut App) {
+    let Some(idx) = app.selected_message else {
+        app.status_message = "请先选中一条消息".to_string();
+        return;
+    };
+    let Some(msg) = app.messages.get(idx) else { return };
+    if msg.msg_type != "voice" {
+        app.status_message = "该消息不是语音消息".to_string();
+        return;
+    }
+    if msg.content.is_empty() {
+        app.status_message = "语音文件尚未下载".to_string();
+        return;
+    }
+
+    let play_cmd = if cfg!(target_os = "macos") {
+        ("afplay", vec![msg.content.clone()])
+    } else {
+        ("aplay", vec![msg.content.clone()])
+    };
+    match std::process::Command::new(play_cmd.0).args(&play_cmd.1).spawn() {
+        Ok(_) => app.status_message = "正在播放语音...".to_string(),
+        Err(e) => app.status_message = format!("播放失败: {}", e),
+    }
+}
+
+/// 发送文件/图片（弹出路径输入框）
+async fn send_file_prompt(app: &mut App, conn: Option<&DaemonConnection>, kind: &str) {
+    // 由于 TUI 没有系统文件选择器，采用命令输入路径的方式：
+    // 把文件路径放入命令输入框，用户确认后发送
+    let hint = if kind == "image" {
+        "/sendimg <文件路径>"
+    } else {
+        "/sendfile <文件路径>"
+    };
+    app.input_mode = InputMode::Normal;
+    app.start_command();
+    let prefix = if kind == "image" { "sendimg " } else { "sendfile " };
+    for c in prefix.chars() {
+        app.command_push(c);
+    }
+    app.status_message = format!("输入{}路径后按 Enter 发送", hint);
+    let _ = conn; // 实际发送在 execute_command 里
 }
 
 async fn send_message(app: &mut App, conn: Option<&DaemonConnection>, content: &str) {
@@ -1109,11 +1369,57 @@ async fn send_message(app: &mut App, conn: Option<&DaemonConnection>, content: &
     }
 }
 
+/// 发送桌面通知（macOS / Linux）
+fn send_desktop_notification(title: &str, body: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let script = format!(
+            "display notification \"{}\" with title \"{}\"",
+            body.replace('"', "'"),
+            title.replace('"', "'")
+        );
+        let _ = std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("notify-send")
+            .args([title, body, "--expire-time=5000"])
+            .spawn();
+    }
+}
+
 fn handle_daemon_event(app: &mut App, method: &str, params: serde_json::Value) {
     match method {
         "event.new_message" => {
             if let Some(msg_val) = params.get("message") {
                 if let Ok(msg) = serde_json::from_value::<Message>(msg_val.clone()) {
+                    // 桌面通知：不是自己发的消息，且当前不在该会话时通知
+                    if app.notifications_enabled && !msg.is_from_self {
+                        let is_current = app
+                            .current_conversation_id
+                            .as_deref()
+                            .map(|id| id == msg.conversation_id)
+                            .unwrap_or(false);
+                        if !is_current {
+                            let conv_name = app
+                                .conversations
+                                .iter()
+                                .find(|c| c.id == msg.conversation_id)
+                                .map(|c| c.display_name.as_str())
+                                .unwrap_or("微信消息");
+                            let body = if msg.content.is_empty() {
+                                format!("[{}]", msg.msg_type)
+                            } else {
+                                let preview: String = msg.content.chars().take(50).collect();
+                                if msg.is_from_self { preview } else {
+                                    format!("{}: {}", msg.sender_name, preview)
+                                }
+                            };
+                            send_desktop_notification(conv_name, &body);
+                        }
+                    }
                     app.handle_new_message(msg);
                 }
             }

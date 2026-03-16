@@ -1,4 +1,4 @@
-use crate::app::{format_time, App, FocusPane, InputMode, Message, MessageAction, SendStatus, ViewMode};
+use crate::app::{format_time, App, FocusPane, InputMode, MentionState, Message, MessageAction, SendStatus, ViewMode};
 use crate::theme::Theme;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -41,6 +41,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
 
     if matches!(app.message_action, MessageAction::Menu(_)) {
         render_action_menu(frame, area, app, theme);
+    }
+
+    if app.mention_state != MentionState::Inactive {
+        render_mention_picker(frame, area, app, theme);
     }
 }
 
@@ -226,6 +230,60 @@ fn render_action_menu(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
 
     let mut state = ListState::default();
     state.select(Some(selected));
+
+    frame.render_widget(Clear, popup);
+    frame.render_stateful_widget(list, popup, &mut state);
+}
+
+fn render_mention_picker(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    if app.mention_filtered.is_empty() && !app.group_members.is_empty() {
+        return; // 过滤无结果时不显示
+    }
+    let count = app.mention_filtered.len().max(1);
+    let popup_h = (count as u16 + 2).min(8);
+    let popup_w = 24u16;
+
+    // 弹窗贴近输入框上方
+    let x = area.x + 2;
+    let y = area.y + area.height.saturating_sub(popup_h + 3);
+    let popup = Rect {
+        x,
+        y,
+        width: popup_w.min(area.width.saturating_sub(4)),
+        height: popup_h,
+    };
+
+    let filter = app.mention_filter();
+    let title = if filter.is_empty() {
+        " @ 成员 ".to_string()
+    } else {
+        format!(" @ {} ", filter)
+    };
+
+    let items: Vec<ListItem> = app
+        .mention_filtered
+        .iter()
+        .filter_map(|&i| app.group_members.get(i))
+        .map(|(_, name)| ListItem::new(Line::from(Span::raw(format!("  {}", name)))))
+        .collect();
+
+    let list = List::new(items)
+        .block(
+            Block::default()
+                .title(title)
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(theme.title))
+                .style(Style::default().bg(theme.bg)),
+        )
+        .highlight_style(
+            Style::default()
+                .bg(theme.selected_bg)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("▸ ");
+
+    let mut state = ListState::default();
+    state.select(Some(app.mention_selected));
 
     frame.render_widget(Clear, popup);
     frame.render_stateful_widget(list, popup, &mut state);

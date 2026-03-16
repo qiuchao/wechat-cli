@@ -20,6 +20,15 @@ pub enum ContactFocus {
     Detail,
 }
 
+/// @提及成员选择器状态
+#[derive(Debug, Clone, PartialEq)]
+pub enum MentionState {
+    /// 未激活
+    Inactive,
+    /// 正在选择成员（过滤词）
+    Selecting(String),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum InputMode {
     Normal,
@@ -174,6 +183,18 @@ pub struct App {
     /// 正在加载更多消息中
     pub loading_more: bool,
 
+    /// @提及成员选择器
+    pub mention_state: MentionState,
+    /// 当前会话的群成员列表（id, 显示名）
+    pub group_members: Vec<(String, String)>,
+    /// @选择器过滤后的成员索引
+    pub mention_filtered: Vec<usize>,
+    /// @选择器当前选中索引
+    pub mention_selected: usize,
+
+    /// 桌面通知开关
+    pub notifications_enabled: bool,
+
     pub status_message: String,
     pub connected: bool,
     pub need_load_conversations: bool,
@@ -210,6 +231,11 @@ impl App {
             forward_message: None,
             has_more_messages: false,
             loading_more: false,
+            mention_state: MentionState::Inactive,
+            group_members: Vec::new(),
+            mention_filtered: Vec::new(),
+            mention_selected: 0,
+            notifications_enabled: true,
             contacts: Vec::new(),
             contact_selected: 0,
             contact_focus: ContactFocus::List,
@@ -731,6 +757,96 @@ impl App {
         self.contact_filtered
             .get(self.contact_selected)
             .and_then(|&i| self.contacts.get(i))
+    }
+
+    // ─── @提及选择器 ──────────────────────────────────────────────────────────
+
+    pub fn open_mention(&mut self) {
+        self.mention_state = MentionState::Selecting(String::new());
+        self.rebuild_mention_filter();
+        self.mention_selected = 0;
+    }
+
+    pub fn close_mention(&mut self) {
+        self.mention_state = MentionState::Inactive;
+        self.mention_filtered.clear();
+    }
+
+    pub fn mention_filter(&self) -> &str {
+        match &self.mention_state {
+            MentionState::Selecting(s) => s.as_str(),
+            _ => "",
+        }
+    }
+
+    pub fn mention_filter_push(&mut self, c: char) {
+        if let MentionState::Selecting(ref mut s) = self.mention_state {
+            s.push(c);
+        }
+        self.rebuild_mention_filter();
+        self.mention_selected = 0;
+    }
+
+    pub fn mention_filter_pop(&mut self) {
+        if let MentionState::Selecting(ref mut s) = self.mention_state {
+            s.pop();
+        }
+        self.rebuild_mention_filter();
+    }
+
+    pub fn rebuild_mention_filter(&mut self) {
+        let q = self.mention_filter().to_lowercase();
+        self.mention_filtered = self
+            .group_members
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, name))| q.is_empty() || name.to_lowercase().contains(&q))
+            .map(|(i, _)| i)
+            .collect();
+        if self.mention_selected >= self.mention_filtered.len() {
+            self.mention_selected = 0;
+        }
+    }
+
+    pub fn mention_up(&mut self) {
+        if self.mention_selected > 0 {
+            self.mention_selected -= 1;
+        }
+    }
+
+    pub fn mention_down(&mut self) {
+        if !self.mention_filtered.is_empty()
+            && self.mention_selected < self.mention_filtered.len() - 1
+        {
+            self.mention_selected += 1;
+        }
+    }
+
+    /// 选中当前 @ 成员，插入到输入中，返回插入的文本
+    pub fn confirm_mention(&mut self) -> Option<String> {
+        let idx = *self.mention_filtered.get(self.mention_selected)?;
+        let (_, name) = self.group_members.get(idx)?.clone();
+        // 删掉输入框里 @ 后面已打的过滤词
+        let filter_len = self.mention_filter().chars().count();
+        for _ in 0..filter_len {
+            self.delete_char();
+        }
+        // 删掉 @ 符号本身
+        self.delete_char();
+        let insert = format!("@{} ", name);
+        for c in insert.chars() {
+            self.insert_char(c);
+        }
+        self.close_mention();
+        Some(insert)
+    }
+
+    /// 判断是否为群聊
+    pub fn is_group_chat(&self) -> bool {
+        self.conversations
+            .get(self.selected_conversation)
+            .map(|c| c.conv_type == "group")
+            .unwrap_or(false)
     }
 }
 

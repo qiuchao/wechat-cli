@@ -55,6 +55,12 @@ func (h *Handler) HandleRequest(client *Client, req *Request) *Response {
 		return h.handleSaveDraft(req)
 	case "contact.list":
 		return h.handleContactList(req)
+	case "contact.members":
+		return h.handleContactMembers(req)
+	case "message.send_image":
+		return h.handleSendMedia(req, "image")
+	case "message.send_file":
+		return h.handleSendMedia(req, "file")
 	default:
 		return NewErrorResponse(req.ID, -32601, fmt.Sprintf("Method not found: %s", req.Method))
 	}
@@ -667,4 +673,91 @@ h1{color:#333;border-bottom:2px solid #07c160;padding-bottom:8px}
 	}
 	sb.WriteString(`</body></html>`)
 	return sb.String()
+}
+
+// handleSendMedia 处理图片/文件发送（测试模式：路径存入 content 字段）
+func (h *Handler) handleSendMedia(req *Request, mediaType string) *Response {
+	var params struct {
+		AccountID      string `json:"account_id"`
+		ConversationID string `json:"conversation_id"`
+		Path           string `json:"path"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return NewErrorResponse(req.ID, -32602, "Invalid params: "+err.Error())
+	}
+	if params.AccountID == "" || params.ConversationID == "" || params.Path == "" {
+		return NewErrorResponse(req.ID, -32602, "account_id, conversation_id, and path are required")
+	}
+
+	accDB, err := h.db.AccountDB(params.AccountID)
+	if err != nil {
+		return NewErrorResponse(req.ID, -32000, "Database error: "+err.Error())
+	}
+
+	now := time.Now().Format(time.RFC3339)
+	result, err := accDB.Exec(
+		`INSERT INTO messages (conversation_id, sender_id, sender_name, msg_type, content, is_from_self, send_status, created_at) VALUES (?, 'mock_self', '我', ?, ?, 1, 'sent', ?)`,
+		params.ConversationID, mediaType, params.Path, now,
+	)
+	if err != nil {
+		return NewErrorResponse(req.ID, -32000, "Insert message failed: "+err.Error())
+	}
+	msgID, _ := result.LastInsertId()
+
+	preview := "[" + mediaType + "]"
+	_, _ = accDB.Exec(
+		`UPDATE conversations SET last_message = ?, last_message_at = ?, updated_at = ? WHERE id = ?`,
+		preview, now, now, params.ConversationID,
+	)
+
+	logger.Debug("Media sent", "account", params.AccountID, "type", mediaType, "path", params.Path)
+	return NewResponse(req.ID, map[string]interface{}{"message_id": msgID})
+}
+
+// handleContactMembers 获取群聊成员列表
+func (h *Handler) handleContactMembers(req *Request) *Response {
+	var params struct {
+		AccountID      string `json:"account_id"`
+		ConversationID string `json:"conversation_id"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return NewErrorResponse(req.ID, -32602, "Invalid params: "+err.Error())
+	}
+	if params.AccountID == "" || params.ConversationID == "" {
+		return NewErrorResponse(req.ID, -32602, "account_id and conversation_id are required")
+	}
+
+	accDB, err := h.db.AccountDB(params.AccountID)
+	if err != nil {
+		return NewErrorResponse(req.ID, -32000, "Database error: "+err.Error())
+	}
+
+	// 从 messages 表中提取该会话出现过的发送者作为成员
+	rows, err := accDB.Query(
+		`SELECT DISTINCT sender_id, sender_name FROM messages
+		 WHERE conversation_id = ? AND is_from_self = 0
+		 ORDER BY sender_name`,
+		params.ConversationID,
+	)
+	if err != nil {
+		return NewErrorResponse(req.ID, -32000, "Query error: "+err.Error())
+	}
+	defer rows.Close()
+
+	type member struct {
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	}
+	var members []member
+	for rows.Next() {
+		var m member
+		if err := rows.Scan(&m.ID, &m.Name); err != nil {
+			continue
+		}
+		members = append(members, m)
+	}
+	if members == nil {
+		members = []member{}
+	}
+	return NewResponse(req.ID, map[string]interface{}{"members": members})
 }
