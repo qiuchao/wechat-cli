@@ -113,6 +113,26 @@ pub struct AutoReplyRule {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+pub struct GroupMember {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub nickname: String,
+    #[serde(default)]
+    pub remark_name: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ConvInfo {
+    pub total: i64,
+    pub from_self: i64,
+    pub from_others: i64,
+    pub first_at: String,
+    pub last_at: String,
+    pub sender_count: i64,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
 pub struct Contact {
     #[serde(default)]
     pub id: String,
@@ -258,6 +278,17 @@ pub struct App {
     pub reconnect_attempts: u32,
     /// 待切换主题（由 /theme 命令设置）
     pub pending_theme: Option<String>,
+
+    /// 联系人分类过滤：""=全部 "friend"=好友 "group"=群 "official"=公众号
+    pub contact_type_filter: String,
+    /// 群成员完整列表（群详情视图）
+    pub group_member_list: Vec<GroupMember>,
+    /// 群成员列表滚动偏移
+    pub group_member_scroll: usize,
+    /// 是否正在查看群成员列表
+    pub show_group_members: bool,
+    /// 当前会话统计信息
+    pub conv_info: Option<ConvInfo>,
 }
 
 impl App {
@@ -311,6 +342,11 @@ impl App {
             contact_filter: String::new(),
             contact_filtered: Vec::new(),
             editing_remark: None,
+            contact_type_filter: String::new(),
+            group_member_list: Vec::new(),
+            group_member_scroll: 0,
+            show_group_members: false,
+            conv_info: None,
             status_message: "启动中...".to_string(),
             connected: false,
             need_load_conversations: false,

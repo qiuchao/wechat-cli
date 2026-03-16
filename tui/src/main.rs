@@ -6,8 +6,8 @@ mod theme;
 mod ui;
 
 use app::{
-    App, AutoReplyRule, Contact, ContactFocus, Conversation, FocusPane, FriendRequest,
-    InputMode, MentionState, Message, MessageAction, SendStatus, ViewMode,
+    App, AutoReplyRule, Contact, ContactFocus, Conversation, ConvInfo, FocusPane, FriendRequest,
+    GroupMember, InputMode, MentionState, Message, MessageAction, SendStatus, ViewMode,
 };
 use std::fs;
 use config::TuiConfig;
@@ -510,6 +510,27 @@ async fn handle_key_contacts(
                 .unwrap_or_default();
             app.editing_remark = Some(current_remark);
         }
+        // 1/2/3/4：分类过滤（全部/好友/群/公众号）
+        (ContactFocus::List, KeyCode::Char('1')) => {
+            app.contact_type_filter = String::new();
+            app.contact_filter.clear();
+            load_contacts_filtered(app, conn).await;
+        }
+        (ContactFocus::List, KeyCode::Char('2')) => {
+            app.contact_type_filter = "friend".to_string();
+            app.contact_filter.clear();
+            load_contacts_filtered(app, conn).await;
+        }
+        (ContactFocus::List, KeyCode::Char('3')) => {
+            app.contact_type_filter = "group".to_string();
+            app.contact_filter.clear();
+            load_contacts_filtered(app, conn).await;
+        }
+        (ContactFocus::List, KeyCode::Char('4')) => {
+            app.contact_type_filter = "official".to_string();
+            app.contact_filter.clear();
+            load_contacts_filtered(app, conn).await;
+        }
         // Backspace：删除过滤词
         (ContactFocus::List, KeyCode::Backspace) => {
             app.contact_filter_pop();
@@ -581,6 +602,27 @@ async fn handle_key_msg_list(
     _modifiers: KeyModifiers,
     conn: Option<&DaemonConnection>,
 ) {
+    // 群成员列表弹窗激活时，先拦截
+    if app.show_group_members {
+        match code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('G') => {
+                app.show_group_members = false;
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if app.group_member_scroll + 1 < app.group_member_list.len() {
+                    app.group_member_scroll += 1;
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                if app.group_member_scroll > 0 {
+                    app.group_member_scroll -= 1;
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+
     match code {
         KeyCode::Esc | KeyCode::Char('q') => {
             if app.selected_message.is_some() {
@@ -612,6 +654,10 @@ async fn handle_key_msg_list(
         }
         KeyCode::PageDown => app.scroll_messages_down(),
         KeyCode::Enter if app.selected_message.is_some() => app.open_message_menu(),
+        // G：显示群成员列表
+        KeyCode::Char('G') => load_group_members_full(app, conn).await,
+        // I：显示会话统计信息
+        KeyCode::Char('I') => load_conv_info(app, conn).await,
         // o：打开媒体文件（图片/文件/视频）
         KeyCode::Char('o') => open_media(app),
         // p：播放语音
@@ -960,6 +1006,27 @@ async fn execute_command(
                     app.status_message = "用法: /autoreply [list|add|del]".to_string();
                 }
             }
+        }
+        // /info：显示当前会话统计
+        "info" | "i" => {
+            load_conv_info(app, conn).await;
+        }
+        // /members：显示当前群成员列表
+        "members" | "m" => {
+            load_group_members_full(app, conn).await;
+        }
+        // /contacts [all|friend|group|official]
+        "contacts" | "c" => {
+            let filter = match arg {
+                "friend" | "f" => "friend",
+                "group" | "g" => "group",
+                "official" | "o" => "official",
+                _ => "",
+            };
+            app.contact_type_filter = filter.to_string();
+            app.view_mode = ViewMode::Contacts;
+            app.contact_filter.clear();
+            load_contacts_filtered(app, conn).await;
         }
         _ => {
             app.status_message = format!("未知命令: /{}", name);
@@ -1940,5 +2007,119 @@ fn handle_daemon_event(app: &mut App, method: &str, params: serde_json::Value) {
             app.status_message = "与daemon断开，正在重连...".to_string();
         }
         _ => {}
+    }
+}
+
+// ─── 会话统计 ──────────────────────────────────────────────────────────────────
+
+async fn load_conv_info(app: &mut App, conn: Option<&DaemonConnection>) {
+    let (Some(c), Some(aid), Some(cid)) = (
+        conn,
+        app.account_id.as_deref(),
+        app.current_conversation_id.as_deref(),
+    ) else {
+        app.status_message = "请先打开一个会话".to_string();
+        return;
+    };
+    match c
+        .send_request(
+            "conversation.info",
+            json!({"account_id": aid, "conversation_id": cid}),
+        )
+        .await
+    {
+        Ok(result) => {
+            let info = ConvInfo {
+                total: result["total"].as_i64().unwrap_or(0),
+                from_self: result["from_self"].as_i64().unwrap_or(0),
+                from_others: result["from_others"].as_i64().unwrap_or(0),
+                first_at: result["first_at"].as_str().unwrap_or("").to_string(),
+                last_at: result["last_at"].as_str().unwrap_or("").to_string(),
+                sender_count: result["sender_count"].as_i64().unwrap_or(0),
+            };
+            let first_display = if info.first_at.len() >= 10 {
+                info.first_at[..10].to_string()
+            } else {
+                info.first_at.clone()
+            };
+            let msg = format!(
+                "共 {} 条消息（我: {} 对方: {}），{}人参与，首条: {}",
+                info.total, info.from_self, info.from_others,
+                info.sender_count, first_display,
+            );
+            app.conv_info = Some(info);
+            app.status_message = msg;
+        }
+        Err(e) => {
+            app.status_message = format!("获取统计失败: {}", e);
+        }
+    }
+}
+
+// ─── 群成员完整列表 ────────────────────────────────────────────────────────────
+
+async fn load_group_members_full(app: &mut App, conn: Option<&DaemonConnection>) {
+    let (Some(c), Some(aid), Some(cid)) = (
+        conn,
+        app.account_id.as_deref(),
+        app.current_conversation_id.as_deref(),
+    ) else {
+        app.status_message = "请先打开一个群会话".to_string();
+        return;
+    };
+    match c
+        .send_request(
+            "contact.group_members_full",
+            json!({"account_id": aid, "conversation_id": cid}),
+        )
+        .await
+    {
+        Ok(result) => {
+            if let Some(members_val) = result.get("members") {
+                if let Ok(members) =
+                    serde_json::from_value::<Vec<GroupMember>>(members_val.clone())
+                {
+                    let count = members.len();
+                    app.group_member_list = members;
+                    app.group_member_scroll = 0;
+                    app.show_group_members = true;
+                    app.status_message = format!("群成员：共 {} 人（Esc 关闭）", count);
+                }
+            }
+        }
+        Err(e) => {
+            app.status_message = format!("获取群成员失败: {}", e);
+        }
+    }
+}
+
+// ─── 联系人分类加载 ────────────────────────────────────────────────────────────
+
+async fn load_contacts_filtered(app: &mut App, conn: Option<&DaemonConnection>) {
+    let (Some(c), Some(aid)) = (conn, app.account_id.as_deref()) else {
+        return;
+    };
+    match c
+        .send_request("contact.list", json!({"account_id": aid}))
+        .await
+    {
+        Ok(result) => {
+            if let Some(arr) = result["contacts"].as_array() {
+                let mut contacts: Vec<Contact> = arr
+                    .iter()
+                    .filter_map(|v| serde_json::from_value::<Contact>(v.clone()).ok())
+                    .collect();
+                if !app.contact_type_filter.is_empty() {
+                    let filter = app.contact_type_filter.clone();
+                    contacts.retain(|c| c.contact_type == filter);
+                }
+                app.contacts = contacts;
+                app.contact_selected = 0;
+                app.contact_filtered = (0..app.contacts.len()).collect();
+            }
+        }
+        Err(e) => {
+            app.status_message = format!("加载联系人失败: {}", e);
+        }
     }
 }

@@ -46,6 +46,65 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     if app.mention_state != MentionState::Inactive {
         render_mention_picker(frame, area, app, theme);
     }
+
+    if app.show_group_members {
+        render_group_members_popup(frame, area, app, theme);
+    }
+}
+
+fn render_group_members_popup(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    let pop_w = area.width.min(50);
+    let pop_h = area.height.saturating_sub(6).min(30);
+    let pop_x = area.x + (area.width.saturating_sub(pop_w)) / 2;
+    let pop_y = area.y + (area.height.saturating_sub(pop_h)) / 2;
+    let pop_area = ratatui::layout::Rect::new(pop_x, pop_y, pop_w, pop_h);
+
+    frame.render_widget(Clear, pop_area);
+
+    let title = format!(" 群成员 ({}) ", app.group_member_list.len());
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.title))
+        .style(Style::default().bg(theme.bg).fg(theme.fg));
+
+    let inner = block.inner(pop_area);
+    frame.render_widget(block, pop_area);
+
+    let visible_h = inner.height.saturating_sub(1) as usize;
+    let start = app.group_member_scroll;
+    let end = (start + visible_h).min(app.group_member_list.len());
+
+    let mut list_items: Vec<ListItem> = Vec::new();
+    if start < end {
+        for (i, m) in app.group_member_list[start..end].iter().enumerate() {
+            let display = if !m.remark_name.is_empty() {
+                format!("  {}（{}）", m.remark_name, m.nickname)
+            } else {
+                format!("  {}", m.nickname)
+            };
+            let style = if i == 0 && start > 0 {
+                Style::default().fg(theme.dim)
+            } else {
+                Style::default().fg(theme.fg)
+            };
+            list_items.push(ListItem::new(Line::from(Span::styled(display, style))));
+        }
+    }
+
+    let list = List::new(list_items);
+    frame.render_widget(list, inner);
+
+    if inner.height > 1 {
+        let hint_area = ratatui::layout::Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1);
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                " j/k 滚动  G/Esc 关闭",
+                Style::default().fg(Color::DarkGray),
+            )),
+            hint_area,
+        );
+    }
 }
 
 fn render_empty(frame: &mut Frame, area: Rect, theme: &Theme) {

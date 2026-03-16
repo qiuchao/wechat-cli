@@ -142,7 +142,7 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         "输入备注名 │ Enter 保存 │ Esc 取消"
     } else {
         match &app.contact_focus {
-            ContactFocus::List => "j/k 导航 │ 输入筛选 │ Enter 发起会话 │ Tab 切换 │ F2/Esc 返回",
+            ContactFocus::List => "j/k 导航 │ 1全部 2好友 3群 4公众号 │ 输入筛选 │ Enter 发起会话 │ Tab 切换",
             ContactFocus::Detail => "Enter 发起会话 │ r 设置备注 │ Tab 切换 │ F2/Esc 返回",
         }
     };
@@ -158,11 +158,11 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
             "Tab 切换面板 │ P 置顶 │ M 静音 │ F2 好友 │ Esc 返回",
         (ViewMode::Chat, InputMode::Normal, FocusPane::MessageList, MessageAction::None)
             if app.selected_message.is_some() =>
-            "j/k 选消息 │ Enter 菜单 │ o 打开 │ r 重试 │ Esc 取消选中",
+            "j/k 选消息 │ Enter 菜单 │ o 打开 │ r 重试 │ G 群成员 │ I 统计 │ Esc 取消选中",
         (ViewMode::Chat, InputMode::Normal, FocusPane::MessageList, MessageAction::Menu(_)) =>
             "j/k 移动 │ Enter 确认 │ Esc 关闭菜单",
         (ViewMode::Chat, InputMode::Normal, FocusPane::MessageList, _) =>
-            "Tab 切换 │ j/k 选消息 │ i 输入 │ o 打开 │ p 语音 │ / 搜索 │ Esc 返回",
+            "Tab 切换 │ j/k 选消息 │ i 输入 │ G 群成员 │ I 统计 │ o 打开 │ Esc 返回",
         (ViewMode::Chat, InputMode::Editing, _, _) =>
             "Enter 发送 │ Shift+Enter 换行 │ @ 提及 │ Ctrl+I 图片 │ Ctrl+A 文件 │ Esc 取消",
         (ViewMode::Search, _, _, _) =>
@@ -390,10 +390,15 @@ fn render_help(frame: &mut Frame, area: Rect, theme: &Theme) {
             Style::default().fg(theme.title).add_modifier(Modifier::BOLD),
         )),
         Line::from("  j/k         导航好友"),
+        Line::from("  1           显示全部联系人"),
+        Line::from("  2           只显示好友"),
+        Line::from("  3           只显示群聊"),
+        Line::from("  4           只显示公众号"),
         Line::from("  输入字母     即时筛选好友"),
         Line::from("  Backspace   删除筛选词"),
         Line::from("  Tab         切换列表/详情焦点"),
         Line::from("  Enter       发起与该好友的会话"),
+        Line::from("  r           设置好友备注"),
         Line::from("  F2 / Esc    返回会话界面"),
         Line::from(""),
         Line::from(Span::styled(
@@ -435,14 +440,21 @@ fn render_help(frame: &mut Frame, area: Rect, theme: &Theme) {
         )),
         Line::from("  o            打开图片/视频/文件"),
         Line::from("  p            播放语音消息"),
+        Line::from("  r            重试失败消息"),
+        Line::from("  G            查看群成员列表（群聊）"),
+        Line::from("  I            查看会话统计信息"),
         Line::from(""),
         Line::from(Span::styled(
             "命令（/ 前缀）",
             Style::default().fg(theme.title).add_modifier(Modifier::BOLD),
         )),
         Line::from("  /search <词>   搜索消息"),
+        Line::from("  /info           查看当前会话统计"),
+        Line::from("  /members        查看群成员列表"),
+        Line::from("  /contacts [f|g] 打开联系人（可指定分类）"),
         Line::from("  /export json   导出聊天记录（JSON）"),
         Line::from("  /export html   导出聊天记录（HTML）"),
+        Line::from("  /export csv    导出聊天记录（CSV）"),
         Line::from("  /sendimg <路径> 发送图片"),
         Line::from("  /sendfile <路径> 发送文件"),
         Line::from("  /theme dark|light|solarized|nord 切换主题"),

@@ -1,9 +1,9 @@
 use crate::app::{App, Contact, ContactFocus};
 use crate::theme::Theme;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
@@ -15,17 +15,82 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
 
     render_contact_list(frame, layout[0], app, theme);
     render_contact_detail(frame, layout[1], app, theme);
+
+    if app.show_group_members {
+        render_group_members_popup(frame, area, app, theme);
+    }
+}
+
+fn render_group_members_popup(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    let pop_w = area.width.min(50);
+    let pop_h = area.height.saturating_sub(6).min(30);
+    let pop_x = area.x + (area.width.saturating_sub(pop_w)) / 2;
+    let pop_y = area.y + (area.height.saturating_sub(pop_h)) / 2;
+    let pop_area = Rect::new(pop_x, pop_y, pop_w, pop_h);
+
+    frame.render_widget(Clear, pop_area);
+
+    let title = format!(" 群成员 ({}) ", app.group_member_list.len());
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.title))
+        .style(Style::default().bg(theme.bg).fg(theme.fg));
+
+    let inner = block.inner(pop_area);
+    frame.render_widget(block, pop_area);
+
+    let visible_h = inner.height as usize;
+    let start = app.group_member_scroll;
+    let end = (start + visible_h).min(app.group_member_list.len());
+    let items: Vec<ListItem> = app.group_member_list[start..end]
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let display = if !m.remark_name.is_empty() {
+                format!("  {}（{}）", m.remark_name, m.nickname)
+            } else {
+                format!("  {}", m.nickname)
+            };
+            let style = if i + start == app.group_member_scroll {
+                Style::default().fg(theme.selected_bg).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme.fg)
+            };
+            ListItem::new(Line::from(Span::styled(display, style)))
+        })
+        .collect();
+
+    let list = List::new(items);
+    frame.render_widget(list, inner);
+
+    // 底部提示
+    if inner.height > 1 {
+        let hint_area = Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1);
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                " j/k 滚动  Esc 关闭",
+                Style::default().fg(Color::DarkGray),
+            )),
+            hint_area,
+        );
+    }
 }
 
 fn render_contact_list(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     let focused = app.contact_focus == ContactFocus::List;
     let border_color = if focused { theme.title } else { theme.border };
 
-    // 有过滤词时在标题显示
+    let type_label = match app.contact_type_filter.as_str() {
+        "friend" => "好友",
+        "group" => "群聊",
+        "official" => "公众号",
+        _ => "全部",
+    };
     let title = if app.contact_filter.is_empty() {
-        format!(" 好友 ({}) ", app.contact_filtered.len())
+        format!(" {} ({}) ", type_label, app.contact_filtered.len())
     } else {
-        format!(" 好友 ({}) 🔍{} ", app.contact_filtered.len(), app.contact_filter)
+        format!(" {} ({}) 🔍{} ", type_label, app.contact_filtered.len(), app.contact_filter)
     };
 
     let block = Block::default()

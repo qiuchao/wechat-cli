@@ -83,6 +83,10 @@ func (h *Handler) HandleRequest(client *Client, req *Request) *Response {
 		return h.handleAutoReplyDelete(req)
 	case "auto_reply.toggle":
 		return h.handleAutoReplyToggle(req)
+	case "conversation.info":
+		return h.handleConversationInfo(req)
+	case "contact.group_members_full":
+		return h.handleGroupMembersFull(req)
 	default:
 		return NewErrorResponse(req.ID, -32601, fmt.Sprintf("Method not found: %s", req.Method))
 	}
@@ -548,7 +552,7 @@ func (h *Handler) handleMessageExport(req *Request) *Response {
 	var params struct {
 		AccountID      string `json:"account_id"`
 		ConversationID string `json:"conversation_id"`
-		Format         string `json:"format"` // "json" | "html"
+		Format         string `json:"format"` 	// "json" | "html" | "csv"
 	}
 	if err := json.Unmarshal(req.Params, &params); err != nil {
 		return NewErrorResponse(req.ID, -32602, "Invalid params: "+err.Error())
@@ -558,6 +562,9 @@ func (h *Handler) handleMessageExport(req *Request) *Response {
 	}
 	if params.Format == "" {
 		params.Format = "json"
+	}
+	if params.Format != "json" && params.Format != "html" && params.Format != "csv" {
+		return NewErrorResponse(req.ID, -32602, "format must be json, html, or csv")
 	}
 
 	accDB, err := h.db.AccountDB(params.AccountID)
@@ -607,6 +614,14 @@ func (h *Handler) handleMessageExport(req *Request) *Response {
 			"content": content,
 			"count":   len(msgs),
 		})
+	case "csv":
+		content := buildCSVExport(msgs)
+		return NewResponse(req.ID, map[string]interface{}{
+			"format":  "csv",
+			"name":    convName,
+			"content": content,
+			"count":   len(msgs),
+		})
 	default:
 		data, _ := json.MarshalIndent(map[string]interface{}{
 			"conversation": convName,
@@ -620,6 +635,27 @@ func (h *Handler) handleMessageExport(req *Request) *Response {
 			"count":   len(msgs),
 		})
 	}
+}
+
+func buildCSVExport(msgs []exportMsg) string {
+	var sb strings.Builder
+	sb.WriteString("id,sender_id,sender_name,msg_type,content,is_from_self,is_revoked,created_at\n")
+	for _, m := range msgs {
+		content := strings.ReplaceAll(m.Content, "\"", "\"\"")
+		senderName := strings.ReplaceAll(m.SenderName, "\"", "\"\"")
+		fromSelf := "0"
+		if m.IsFromSelf {
+			fromSelf = "1"
+		}
+		revoked := "0"
+		if m.IsRevoked {
+			revoked = "1"
+		}
+		sb.WriteString(fmt.Sprintf("%d,\"%s\",\"%s\",\"%s\",\"%s\",%s,%s,\"%s\"\n",
+			m.ID, m.SenderID, senderName, m.MsgType, content, fromSelf, revoked, m.CreatedAt,
+		))
+	}
+	return sb.String()
 }
 
 type exportMsg struct {
@@ -1101,4 +1137,148 @@ func (h *Handler) handleAutoReplyToggle(req *Request) *Response {
 	}
 	_, _ = accDB.Exec(`UPDATE auto_replies SET enabled = ? WHERE id = ?`, val, params.ID)
 	return NewResponse(req.ID, map[string]interface{}{"enabled": params.Enabled})
+}
+
+// ─── 会话统计 ──────────────────────────────────────────────────────────────────
+
+func (h *Handler) handleConversationInfo(req *Request) *Response {
+	var params struct {
+		AccountID      string `json:"account_id"`
+		ConversationID string `json:"conversation_id"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return NewErrorResponse(req.ID, -32602, "Invalid params: "+err.Error())
+	}
+	if params.AccountID == "" || params.ConversationID == "" {
+		return NewErrorResponse(req.ID, -32602, "account_id and conversation_id are required")
+	}
+
+	accDB, err := h.db.AccountDB(params.AccountID)
+	if err != nil {
+		return NewErrorResponse(req.ID, -32000, "Database error: "+err.Error())
+	}
+
+	type msgTypeStat struct {
+		MsgType string
+		Count   int
+	}
+
+	// 总消息数、自己发的数、最早最晚时间
+	var total, fromSelf int
+	var firstAt, lastAt string
+	_ = accDB.QueryRow(
+		`SELECT COUNT(*), SUM(CASE WHEN is_from_self=1 THEN 1 ELSE 0 END),
+		        MIN(created_at), MAX(created_at)
+		 FROM messages WHERE conversation_id = ?`,
+		params.ConversationID,
+	).Scan(&total, &fromSelf, &firstAt, &lastAt)
+
+	// 按消息类型统计
+	rows, err := accDB.Query(
+		`SELECT msg_type, COUNT(*) FROM messages WHERE conversation_id = ? GROUP BY msg_type`,
+		params.ConversationID,
+	)
+	typeCounts := map[string]int{}
+	if err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var t string
+			var c int
+			if rows.Scan(&t, &c) == nil {
+				typeCounts[t] = c
+			}
+		}
+	}
+
+	// 参与人数
+	var senderCount int
+	_ = accDB.QueryRow(
+		`SELECT COUNT(DISTINCT sender_id) FROM messages WHERE conversation_id = ? AND is_from_self = 0`,
+		params.ConversationID,
+	).Scan(&senderCount)
+
+	return NewResponse(req.ID, map[string]interface{}{
+		"total":         total,
+		"from_self":     fromSelf,
+		"from_others":   total - fromSelf,
+		"first_at":      firstAt,
+		"last_at":       lastAt,
+		"sender_count":  senderCount,
+		"type_counts":   typeCounts,
+	})
+}
+
+// ─── 群成员完整列表 ────────────────────────────────────────────────────────────
+
+func (h *Handler) handleGroupMembersFull(req *Request) *Response {
+	var params struct {
+		AccountID      string `json:"account_id"`
+		ConversationID string `json:"conversation_id"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return NewErrorResponse(req.ID, -32602, "Invalid params: "+err.Error())
+	}
+	if params.AccountID == "" || params.ConversationID == "" {
+		return NewErrorResponse(req.ID, -32602, "account_id and conversation_id are required")
+	}
+
+	accDB, err := h.db.AccountDB(params.AccountID)
+	if err != nil {
+		return NewErrorResponse(req.ID, -32000, "Database error: "+err.Error())
+	}
+
+	// 从 contacts 表找类型匹配该群的成员，同时联合 messages 找出现过的发言者
+	rows, err := accDB.Query(
+		`SELECT DISTINCT m.sender_id, m.sender_name,
+		        COALESCE(c.nickname, m.sender_name) as nickname,
+		        COALESCE(c.remark_name, '') as remark_name
+		 FROM messages m
+		 LEFT JOIN contacts c ON c.id = m.sender_id
+		 WHERE m.conversation_id = ?
+		 ORDER BY nickname`,
+		params.ConversationID,
+	)
+	if err != nil {
+		return NewErrorResponse(req.ID, -32000, "Query error: "+err.Error())
+	}
+	defer rows.Close()
+
+	type member struct {
+		ID         string `json:"id"`
+		Name       string `json:"name"`
+		Nickname   string `json:"nickname"`
+		RemarkName string `json:"remark_name"`
+	}
+	var members []member
+	for rows.Next() {
+		var m member
+		if err := rows.Scan(&m.ID, &m.Name, &m.Nickname, &m.RemarkName); err != nil {
+			continue
+		}
+		// 加入自己
+		if m.ID == "mock_self" {
+			m.Nickname = "我"
+		}
+		members = append(members, m)
+	}
+
+	// 加入 mock_self（自己也是成员）
+	hasSelf := false
+	for _, m := range members {
+		if m.ID == "mock_self" {
+			hasSelf = true
+			break
+		}
+	}
+	if !hasSelf {
+		members = append([]member{{ID: "mock_self", Name: "mock_self", Nickname: "我", RemarkName: ""}}, members...)
+	}
+
+	if members == nil {
+		members = []member{}
+	}
+	return NewResponse(req.ID, map[string]interface{}{
+		"members": members,
+		"count":   len(members),
+	})
 }
