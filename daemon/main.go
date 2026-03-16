@@ -45,6 +45,9 @@ func main() {
 		os.Exit(1)
 	}
 
+	// 测试模式：恢复已有账号（补充测试数据 + 重启模拟器）
+	accountMgr.RestoreAccounts()
+
 	printBanner(cfg)
 
 	sigCh := make(chan os.Signal, 1)

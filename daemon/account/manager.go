@@ -56,6 +56,87 @@ func (m *Manager) SetServer(s BroadcastServer) {
 	m.server = s
 }
 
+// RestoreAccounts 在测试模式下恢复 main.db 里已有的账号，
+// 确保账号数据库里有测试数据并启动消息模拟器。
+func (m *Manager) RestoreAccounts() {
+	if !m.cfg.Testing.Enabled {
+		return
+	}
+
+	rows, err := m.db.MainDB().Query(
+		`SELECT id, name, nickname, wxid FROM accounts WHERE status != 'offline'`,
+	)
+	if err != nil {
+		logger.Error("RestoreAccounts: query failed", "err", err)
+		return
+	}
+	defer rows.Close()
+
+	td, err := testmode.LoadTestData(m.cfg.Testing.DataFile)
+	if err != nil {
+		logger.Error("RestoreAccounts: load test data failed", "err", err)
+		return
+	}
+
+	for rows.Next() {
+		var id, name, nickname, wxid string
+		if err := rows.Scan(&id, &name, &nickname, &wxid); err != nil {
+			continue
+		}
+
+		accDB, err := m.db.AccountDB(id)
+		if err != nil {
+			logger.Error("RestoreAccounts: open account db", "id", id, "err", err)
+			continue
+		}
+
+		// 检查是否为空库（contacts 为空则认为数据未初始化）
+		var cnt int
+		_ = accDB.QueryRow(`SELECT COUNT(*) FROM contacts`).Scan(&cnt)
+		if cnt == 0 {
+			logger.Info("RestoreAccounts: inserting test data", "account", id)
+			if err := m.insertTestData(accDB, td); err != nil {
+				logger.Error("RestoreAccounts: insert test data", "err", err)
+				continue
+			}
+		}
+
+		// 更新状态为 online
+		_, _ = m.db.MainDB().Exec(
+			`UPDATE accounts SET status = 'online' WHERE id = ?`, id,
+		)
+
+		ctx := &AccountContext{
+			ID:       id,
+			Name:     name,
+			Nickname: nickname,
+			WxID:     wxid,
+			Status:   "online",
+			Bot:      testmode.NewMockBot(&m.cfg.Testing),
+		}
+
+		interval := time.Duration(m.cfg.Testing.MessageInterval) * time.Second
+		if interval <= 0 {
+			interval = 30 * time.Second
+		}
+
+		m.mu.Lock()
+		server := m.server
+		m.accounts[id] = ctx
+		m.mu.Unlock()
+
+		var broadcastFn func(string, interface{})
+		if server != nil {
+			broadcastFn = server.BroadcastEvent
+		}
+		sim := testmode.NewMessageSimulator(accDB, id, td, interval, broadcastFn)
+		ctx.simulator = sim
+		sim.Start()
+
+		logger.Info("RestoreAccounts: restored account", "id", id)
+	}
+}
+
 func (m *Manager) Login(name string) (accountID string, qrcodeURL string, err error) {
 	if m.cfg.Testing.Enabled {
 		return m.testLogin(name)

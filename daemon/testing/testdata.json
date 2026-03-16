@@ -1,37 +1,104 @@
 {
   "users": [
-    {"id": "user_zhang", "name": "张三", "nickname": "张三"},
-    {"id": "user_li",   "name": "李四", "nickname": "李四"},
-    {"id": "user_wang", "name": "王五", "nickname": "王五"},
-    {"id": "user_zhao", "name": "赵六", "nickname": "赵六"},
-    {"id": "user_chen", "name": "陈七", "nickname": "陈七"}
+    {"id": "user_zhang", "name": "张三",   "nickname": "张三",   "remark": "",     "signature": "努力工作，快乐生活"},
+    {"id": "user_li",    "name": "李四",   "nickname": "老李",   "remark": "李四", "signature": "前端搬砖工"},
+    {"id": "user_wang",  "name": "王五",   "nickname": "王哥",   "remark": "王五", "signature": "运动是生活的一部分"},
+    {"id": "user_zhao",  "name": "赵六",   "nickname": "赵六",   "remark": "小赵", "signature": "家和万事兴"},
+    {"id": "user_chen",  "name": "陈七",   "nickname": "陈七",   "remark": "",     "signature": "吃货本货，爱聚餐"},
+    {"id": "user_sun",   "name": "孙八",   "nickname": "八哥",   "remark": "孙八", "signature": "做产品的"},
+    {"id": "user_zhou",  "name": "周九",   "nickname": "周九",   "remark": "",     "signature": "设计师在此"},
+    {"id": "user_wu",    "name": "吴十",   "nickname": "小吴",   "remark": "小吴", "signature": "运维工程师"},
+    {"id": "user_xiao",  "name": "萧十一", "nickname": "萧萧",   "remark": "",     "signature": "Backend is my life"},
+    {"id": "user_pan",   "name": "潘十二", "nickname": "潘哥",   "remark": "老潘", "signature": "大数据搬运工"}
   ],
   "groups": [
-    {"id": "group_work",   "name": "工作群",   "members": ["user_zhang", "user_li", "user_wang", "mock_self"]},
-    {"id": "group_family", "name": "家人群",   "members": ["user_zhao", "user_zhang", "mock_self"]},
-    {"id": "group_friend", "name": "同学群",   "members": ["user_chen", "user_li", "user_wang", "mock_self"]}
+    {"id": "group_work",   "name": "技术研发组",   "members": ["user_zhang", "user_li", "user_wang", "user_xiao", "user_wu", "mock_self"]},
+    {"id": "group_family", "name": "我的家人们",   "members": ["user_zhao", "user_zhang", "mock_self"]},
+    {"id": "group_friend", "name": "大学同学群",   "members": ["user_chen", "user_li", "user_wang", "user_zhou", "mock_self"]},
+    {"id": "group_product","name": "产品讨论组",   "members": ["user_sun", "user_zhou", "user_zhang", "mock_self"]},
+    {"id": "group_ops",    "name": "运维告警群",   "members": ["user_wu", "user_xiao", "mock_self"]}
   ],
   "messages": [
-    {"from": "user_zhang", "to": "mock_self",    "type": "text",    "content": "你好，在吗？"},
-    {"from": "user_li",    "to": "mock_self",    "type": "text",    "content": "明天开会记得带资料"},
-    {"from": "user_zhang", "to": "mock_self",    "type": "text",    "content": "最近项目忙死了，周末能帮我review一下代码吗？"},
-    {"from": "user_zhang", "to": "group_work",   "type": "text",    "content": "项目进度更新一下，大家说说本周完成了哪些"},
-    {"from": "user_wang",  "to": "group_work",   "type": "text",    "content": "好的，我来整理，预计今天下午给出报告"},
-    {"from": "user_li",    "to": "group_work",   "type": "text",    "content": "前端部分已完成80%，剩余联调"},
-    {"from": "user_zhao",  "to": "group_family", "type": "text",    "content": "周末回家吗？妈妈让我问你"},
-    {"from": "user_zhao",  "to": "group_family", "type": "text",    "content": "对了，爸爸生日快到了，要一起去吗？"},
-    {"from": "user_li",    "to": "mock_self",    "type": "text",    "content": "文件发你了，看一下"},
-    {"from": "user_li",    "to": "mock_self",    "type": "file",    "content": ""},
-    {"from": "user_zhang", "to": "mock_self",    "type": "text",    "content": "收到，谢谢"},
-    {"from": "user_wang",  "to": "mock_self",    "type": "text",    "content": "下午有空吗？我们去打球"},
-    {"from": "user_wang",  "to": "mock_self",    "type": "image",   "content": ""},
-    {"from": "user_chen",  "to": "mock_self",    "type": "text",    "content": "好久不见！有时间出来聚聚？"},
-    {"from": "user_chen",  "to": "group_friend", "type": "text",    "content": "同学们注意啦，这周五晚上聚餐，有空的都来！"},
-    {"from": "user_li",    "to": "group_friend", "type": "text",    "content": "我去！几点？"},
-    {"from": "user_chen",  "to": "group_friend", "type": "text",    "content": "晚上7点，老地方"},
-    {"from": "user_wang",  "to": "group_friend", "type": "voice",   "content": ""},
-    {"from": "user_zhang", "to": "mock_self",    "type": "text",    "content": "帮我搜一下上次我们讨论架构的记录，关键词是微服务"},
-    {"from": "user_li",    "to": "mock_self",    "type": "text",    "content": "关于微服务拆分方案，我整理了一份文档"},
-    {"from": "user_zhao",  "to": "mock_self",    "type": "text",    "content": "妈妈说让你有空回家，好久没回去了"}
+    {"from": "user_zhang", "to": "mock_self",     "type": "text",  "content": "你好，在吗？"},
+    {"from": "mock_self",  "to": "user_zhang",    "type": "text",  "content": "在的，什么事？"},
+    {"from": "user_zhang", "to": "mock_self",     "type": "text",  "content": "上次说的那个微服务架构方案，你review一下？"},
+    {"from": "mock_self",  "to": "user_zhang",    "type": "text",  "content": "可以，你发我链接"},
+    {"from": "user_zhang", "to": "mock_self",     "type": "text",  "content": "https://doc.example.com/arch-v2，主要看第三节"},
+    {"from": "mock_self",  "to": "user_zhang",    "type": "text",  "content": "好，我下午看，有问题再找你"},
+
+    {"from": "user_li",    "to": "mock_self",     "type": "text",  "content": "明天开会记得带资料"},
+    {"from": "mock_self",  "to": "user_li",       "type": "text",  "content": "哪个会？"},
+    {"from": "user_li",    "to": "mock_self",     "type": "text",  "content": "季度复盘，10点会议室B"},
+    {"from": "mock_self",  "to": "user_li",       "type": "text",  "content": "收到，我会准时到"},
+    {"from": "user_li",    "to": "mock_self",     "type": "file",  "content": "Q3复盘报告.xlsx"},
+    {"from": "user_li",    "to": "mock_self",     "type": "text",  "content": "这是我整理的报告，你先过一眼"},
+
+    {"from": "user_wang",  "to": "mock_self",     "type": "text",  "content": "下午有空吗？我们去打球"},
+    {"from": "mock_self",  "to": "user_wang",     "type": "text",  "content": "几点？"},
+    {"from": "user_wang",  "to": "mock_self",     "type": "text",  "content": "3点，公司楼下"},
+    {"from": "user_wang",  "to": "mock_self",     "type": "image", "content": "[球场照片]"},
+    {"from": "mock_self",  "to": "user_wang",     "type": "text",  "content": "好，到时候见"},
+
+    {"from": "user_zhao",  "to": "mock_self",     "type": "text",  "content": "妈妈说让你有空回家，好久没回去了"},
+    {"from": "mock_self",  "to": "user_zhao",     "type": "text",  "content": "下周末回，你告诉妈妈"},
+    {"from": "user_zhao",  "to": "mock_self",     "type": "text",  "content": "好的，爸爸生日就在下周，正好"},
+    {"from": "mock_self",  "to": "user_zhao",     "type": "text",  "content": "哦对，我差点忘了，我去买个蛋糕"},
+
+    {"from": "user_chen",  "to": "mock_self",     "type": "text",  "content": "好久不见！有时间出来聚聚？"},
+    {"from": "mock_self",  "to": "user_chen",     "type": "text",  "content": "这周五可以，你定地方"},
+    {"from": "user_chen",  "to": "mock_self",     "type": "text",  "content": "就老地方，烤鱼店，7点"},
+    {"from": "mock_self",  "to": "user_chen",     "type": "text",  "content": "OK，不见不散"},
+
+    {"from": "user_sun",   "to": "mock_self",     "type": "text",  "content": "新需求文档发你了，这周能排期吗？"},
+    {"from": "mock_self",  "to": "user_sun",      "type": "text",  "content": "看了，大部分可以，有两个功能点需要讨论"},
+    {"from": "user_sun",   "to": "mock_self",     "type": "text",  "content": "明天下午茶时间我们碰一下？"},
+    {"from": "mock_self",  "to": "user_sun",      "type": "text",  "content": "行，3点半"},
+
+    {"from": "user_zhou",  "to": "mock_self",     "type": "text",  "content": "UI稿更新了，你看下新版本效果"},
+    {"from": "user_zhou",  "to": "mock_self",     "type": "image", "content": "[设计稿截图]"},
+    {"from": "mock_self",  "to": "user_zhou",     "type": "text",  "content": "新版本干净多了，主色调我喜欢"},
+    {"from": "user_zhou",  "to": "mock_self",     "type": "text",  "content": "谢谢，按你意见改了间距"},
+
+    {"from": "user_wu",    "to": "mock_self",     "type": "text",  "content": "线上有个服务内存泄漏告警，正在查"},
+    {"from": "mock_self",  "to": "user_wu",       "type": "text",  "content": "是哪个服务？"},
+    {"from": "user_wu",    "to": "mock_self",     "type": "text",  "content": "message-consumer，已重启，暂时恢复"},
+    {"from": "mock_self",  "to": "user_wu",       "type": "text",  "content": "帮我看下日志，最近有没有新部署"},
+
+    {"from": "user_zhang", "to": "group_work",    "type": "text",  "content": "项目进度更新一下，大家说说本周完成了哪些"},
+    {"from": "user_wang",  "to": "group_work",    "type": "text",  "content": "我这边 API 网关改造完成，已联调"},
+    {"from": "user_li",    "to": "group_work",    "type": "text",  "content": "前端完成80%，剩余联调部分周五交付"},
+    {"from": "user_xiao",  "to": "group_work",    "type": "text",  "content": "后端服务都 ready 了，等前端"},
+    {"from": "mock_self",  "to": "group_work",    "type": "text",  "content": "好，明天站会同步最新进展"},
+    {"from": "user_wu",    "to": "group_work",    "type": "text",  "content": "测试环境我已准备好，随时可以开始集成测试"},
+
+    {"from": "user_zhao",  "to": "group_family",  "type": "text",  "content": "周末回家吗？妈妈让我问你"},
+    {"from": "mock_self",  "to": "group_family",  "type": "text",  "content": "回，下周六"},
+    {"from": "user_zhang", "to": "group_family",  "type": "text",  "content": "我也回，正好一起"},
+    {"from": "user_zhao",  "to": "group_family",  "type": "text",  "content": "太好了！妈妈肯定高兴"},
+
+    {"from": "user_chen",  "to": "group_friend",  "type": "text",  "content": "同学们注意啦，这周五晚上聚餐，有空的都来！"},
+    {"from": "user_li",    "to": "group_friend",  "type": "text",  "content": "我去！几点？"},
+    {"from": "user_chen",  "to": "group_friend",  "type": "text",  "content": "晚上7点，老地方"},
+    {"from": "user_wang",  "to": "group_friend",  "type": "voice", "content": "[语音消息]"},
+    {"from": "user_zhou",  "to": "group_friend",  "type": "text",  "content": "我也参加，好久没聚了"},
+    {"from": "mock_self",  "to": "group_friend",  "type": "text",  "content": "到时候见！"},
+
+    {"from": "user_sun",   "to": "group_product", "type": "text",  "content": "新功能上线反馈怎么样？"},
+    {"from": "user_zhou",  "to": "group_product", "type": "text",  "content": "用户说界面更清晰了，好评"},
+    {"from": "user_zhang", "to": "group_product", "type": "text",  "content": "崩溃率下降了30%，稳定性提升明显"},
+    {"from": "mock_self",  "to": "group_product", "type": "text",  "content": "不错，继续保持"},
+
+    {"from": "user_wu",    "to": "group_ops",     "type": "text",  "content": "⚠️ 告警：数据库连接池达到80%"},
+    {"from": "user_xiao",  "to": "group_ops",     "type": "text",  "content": "已扩容，现在降到40%了"},
+    {"from": "mock_self",  "to": "group_ops",     "type": "text",  "content": "好，继续观察，有问题及时@我"},
+
+    {"from": "user_xiao",  "to": "mock_self",     "type": "text",  "content": "接口文档我更新好了，你看下"},
+    {"from": "mock_self",  "to": "user_xiao",     "type": "text",  "content": "好，我去看"},
+    {"from": "user_xiao",  "to": "mock_self",     "type": "text",  "content": "主要是新增了分页参数和错误码规范"},
+
+    {"from": "user_pan",   "to": "mock_self",     "type": "text",  "content": "上周数据报告给你看一下"},
+    {"from": "user_pan",   "to": "mock_self",     "type": "file",  "content": "weekly_report_data.pdf"},
+    {"from": "mock_self",  "to": "user_pan",      "type": "text",  "content": "收到，DAU涨势不错嘛"},
+    {"from": "user_pan",   "to": "mock_self",     "type": "text",  "content": "对，新用户留存率也提高了，这个功能效果好"}
   ]
 }
