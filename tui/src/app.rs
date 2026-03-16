@@ -191,6 +191,8 @@ pub struct App {
     /// 命令输入内容（/ 后面的字符串）
     pub command_input: String,
 
+    /// 当前高亮的搜索词（跳转后保留用于高亮）
+    pub highlight_query: String,
     /// 搜索查询词
     pub search_query: String,
     /// 搜索结果
@@ -215,6 +217,8 @@ pub struct App {
     pub contact_filter: String,
     /// 过滤后的好友索引列表
     pub contact_filtered: Vec<usize>,
+    /// 备注编辑状态（Some = 正在编辑备注，值为输入内容）
+    pub editing_remark: Option<String>,
 
     /// 是否还有更多历史消息可加载
     pub has_more_messages: bool,
@@ -250,6 +254,10 @@ pub struct App {
     pub need_load_conversations: bool,
     /// 是否需要刷新好友请求
     pub need_load_friend_requests: bool,
+    /// 断线重连尝试次数
+    pub reconnect_attempts: u32,
+    /// 待切换主题（由 /theme 命令设置）
+    pub pending_theme: Option<String>,
 }
 
 impl App {
@@ -275,6 +283,7 @@ impl App {
             input_row: 0,
             cursor_position: 0,
             command_input: String::new(),
+            highlight_query: String::new(),
             search_query: String::new(),
             search_results: Vec::new(),
             search_selected: 0,
@@ -294,11 +303,14 @@ impl App {
             auto_reply_rules: Vec::new(),
             auto_reply_selected: 0,
             need_load_friend_requests: false,
+            reconnect_attempts: 0,
+            pending_theme: None,
             contacts: Vec::new(),
             contact_selected: 0,
             contact_focus: ContactFocus::List,
             contact_filter: String::new(),
             contact_filtered: Vec::new(),
+            editing_remark: None,
             status_message: "启动中...".to_string(),
             connected: false,
             need_load_conversations: false,
@@ -353,6 +365,7 @@ impl App {
         self.reply_to = None;
         self.has_more_messages = false;
         self.loading_more = false;
+        self.highlight_query.clear();
         // 恢复草稿
         let draft = conv.draft.clone();
         self.input_lines = if draft.is_empty() {

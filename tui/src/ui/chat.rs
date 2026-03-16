@@ -88,7 +88,7 @@ fn render_messages(
     }
 
     let mut all_lines =
-        build_message_lines(&app.messages, app.selected_message, theme, inner_width);
+        build_message_lines(&app.messages, app.selected_message, theme, inner_width, &app.highlight_query);
 
     // 顶部加载更多提示
     if app.has_more_messages || app.loading_more {
@@ -289,11 +289,68 @@ fn render_mention_picker(frame: &mut Frame, area: Rect, app: &App, theme: &Theme
     frame.render_stateful_widget(list, popup, &mut state);
 }
 
+/// 将文本按高亮词分割为 Span 列表
+fn highlight_spans(text: &str, query: &str, normal: Style, highlight: Style) -> Vec<Span<'static>> {
+    if query.is_empty() {
+        return vec![Span::styled(text.to_string(), normal)];
+    }
+    let lower_text = text.to_lowercase();
+    let lower_query = query.to_lowercase();
+    let mut spans = Vec::new();
+    let mut pos = 0;
+    let bytes = text.as_bytes();
+    let qlen = lower_query.len();
+    while pos <= text.len().saturating_sub(qlen) {
+        if lower_text[pos..].starts_with(&lower_query) {
+            let matched = &text[pos..pos + qlen];
+            spans.push(Span::styled(matched.to_string(), highlight));
+            pos += qlen;
+        } else {
+            // 找下一个字符边界
+            let ch_len = bytes[pos..].iter().position(|&b| b < 128 || b >= 0xC0)
+                .map(|i| if i == 0 {
+                    // multi-byte: find length
+                    let b = bytes[pos];
+                    if b >= 0xF0 { 4 } else if b >= 0xE0 { 3 } else if b >= 0xC0 { 2 } else { 1 }
+                } else { i })
+                .unwrap_or(1);
+            let ch = &text[pos..pos + ch_len];
+            if let Some(last) = spans.last_mut() {
+                if last.style == normal {
+                    let s = last.content.to_mut();
+                    s.push_str(ch);
+                    pos += ch_len;
+                    continue;
+                }
+            }
+            spans.push(Span::styled(ch.to_string(), normal));
+            pos += ch_len;
+        }
+    }
+    if pos < text.len() {
+        let tail = text[pos..].to_string();
+        if let Some(last) = spans.last_mut() {
+            if last.style == normal {
+                last.content.to_mut().push_str(&tail);
+            } else {
+                spans.push(Span::styled(tail, normal));
+            }
+        } else {
+            spans.push(Span::styled(tail, normal));
+        }
+    }
+    if spans.is_empty() {
+        spans.push(Span::styled(text.to_string(), normal));
+    }
+    spans
+}
+
 fn build_message_lines<'a>(
     messages: &[Message],
     selected_message: Option<usize>,
     theme: &Theme,
     width: u16,
+    highlight_query: &str,
 ) -> Vec<Line<'a>> {
     let mut lines = Vec::new();
     let w = width as usize;
@@ -410,11 +467,14 @@ fn build_message_lines<'a>(
             )));
         } else {
             let content_style = Style::default().fg(theme.fg).bg(content_bg);
+            let highlight_style = Style::default()
+                .fg(Color::Rgb(30, 30, 46))
+                .bg(Color::Rgb(249, 226, 175))
+                .add_modifier(Modifier::BOLD);
             for text_line in msg.content.lines() {
-                lines.push(Line::from(Span::styled(
-                    format!("  {}", text_line),
-                    content_style,
-                )));
+                let mut spans = vec![Span::styled("  ".to_string(), content_style)];
+                spans.extend(highlight_spans(text_line, highlight_query, content_style, highlight_style));
+                lines.push(Line::from(spans));
             }
         }
 

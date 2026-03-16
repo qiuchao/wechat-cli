@@ -5,4 +5,5 @@ pub enum AppEvent {
     Key(KeyEvent),
     DaemonEvent(String, Value),
     Tick,
+    ReconnectTick,
 }

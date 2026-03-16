@@ -13,7 +13,7 @@ use std::fs;
 use config::TuiConfig;
 use connection::DaemonConnection;
 use event::AppEvent;
-use theme::Theme;
+use theme::{Theme, ThemeKind};
 
 use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{
@@ -57,7 +57,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     terminal.clear()?;
 
     let config = TuiConfig::default();
-    let theme = Theme::dark();
+    let mut theme = Theme::dark();
     let mut app = App::new();
 
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<AppEvent>();
@@ -84,7 +84,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    let conn =
+    // 重连定时器：每 3 秒触发一次（断线后使用）
+    let reconnect_tx = event_tx.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(3));
+        loop {
+            interval.tick().await;
+            if reconnect_tx.send(AppEvent::ReconnectTick).is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut conn =
         match DaemonConnection::connect(&config.daemon_host, config.daemon_port).await {
             Ok((c, daemon_event_rx)) => {
                 app.connected = true;
@@ -210,7 +222,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             AppEvent::DaemonEvent(method, params) => {
                 handle_daemon_event(&mut app, &method, params);
             }
+            AppEvent::ReconnectTick => {
+                if !app.connected && app.reconnect_attempts > 0 {
+                    if let Some(new_conn) = try_reconnect(&mut app, &config, &event_tx).await {
+                        conn = Some(new_conn);
+                    }
+                }
+            }
             AppEvent::Tick => {
+                // 主题切换
+                if let Some(ref name) = app.pending_theme.take() {
+                    if let Some(kind) = ThemeKind::from_str(name) {
+                        theme = Theme::from_kind(&kind);
+                    }
+                }
                 if app.need_load_conversations {
                     app.need_load_conversations = false;
                     if let Some(ref c) = conn {
@@ -260,6 +285,52 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+async fn try_reconnect(
+    app: &mut App,
+    config: &TuiConfig,
+    event_tx: &mpsc::UnboundedSender<AppEvent>,
+) -> Option<DaemonConnection> {
+    match DaemonConnection::connect(&config.daemon_host, config.daemon_port).await {
+        Ok((c, daemon_event_rx)) => {
+            app.connected = true;
+            app.reconnect_attempts = 0;
+            app.status_message = "重新连接成功".to_string();
+
+            let daemon_tx = event_tx.clone();
+            tokio::spawn(async move {
+                let mut rx = daemon_event_rx;
+                while let Some((method, params)) = rx.recv().await {
+                    if daemon_tx.send(AppEvent::DaemonEvent(method, params)).is_err() {
+                        break;
+                    }
+                }
+                let _ = daemon_tx.send(AppEvent::DaemonEvent(
+                    "_disconnected".to_string(),
+                    json!({}),
+                ));
+            });
+
+            // 重新加载会话
+            if let Some(ref aid) = app.account_id.clone() {
+                if let Ok(result) = c.send_request("conversation.list", json!({"account_id": aid})).await {
+                    if let Some(convs) = result.get("conversations") {
+                        if let Ok(list) = serde_json::from_value::<Vec<Conversation>>(convs.clone()) {
+                            app.conversations = list;
+                            app.sort_conversations();
+                        }
+                    }
+                }
+            }
+            Some(c)
+        }
+        Err(_) => {
+            app.reconnect_attempts += 1;
+            app.status_message = format!("连接失败，重试中... ({})", app.reconnect_attempts);
+            None
+        }
+    }
 }
 
 // ─── 键盘处理主入口 ────────────────────────────────────────────────────────────
@@ -390,7 +461,25 @@ async fn handle_key_contacts(
     modifiers: KeyModifiers,
     conn: Option<&DaemonConnection>,
 ) {
-    // 过滤模式（contact_focus == List，输入字符过滤）
+    // 备注编辑模式
+    if app.editing_remark.is_some() {
+        match code {
+            KeyCode::Esc => { app.editing_remark = None; }
+            KeyCode::Enter => {
+                let remark = app.editing_remark.take().unwrap_or_default();
+                save_remark(app, &remark, conn).await;
+            }
+            KeyCode::Backspace => {
+                if let Some(ref mut s) = app.editing_remark { s.pop(); }
+            }
+            KeyCode::Char(c) if modifiers == KeyModifiers::NONE => {
+                if let Some(ref mut s) = app.editing_remark { s.push(c); }
+            }
+            _ => {}
+        }
+        return;
+    }
+
     match (&app.contact_focus.clone(), code) {
         // Tab：在列表和详情之间切换焦点
         (_, KeyCode::Tab) | (_, KeyCode::BackTab) => {
@@ -413,6 +502,13 @@ async fn handle_key_contacts(
         // Enter / i：发起与该好友的会话
         (_, KeyCode::Enter) | (ContactFocus::Detail, KeyCode::Char('i')) => {
             open_contact_chat(app, conn).await;
+        }
+        // r：编辑备注名
+        (ContactFocus::Detail, KeyCode::Char('r')) => {
+            let current_remark = app.selected_contact()
+                .map(|c| c.remark_name.clone())
+                .unwrap_or_default();
+            app.editing_remark = Some(current_remark);
         }
         // Backspace：删除过滤词
         (ContactFocus::List, KeyCode::Backspace) => {
@@ -808,6 +904,17 @@ async fn execute_command(
                 }
             }
         }
+        // /theme dark|light|solarized|nord
+        "theme" | "t" => {
+            if arg.is_empty() {
+                app.status_message = "可用主题: dark, light, solarized, nord".to_string();
+            } else if ThemeKind::from_str(arg).is_some() {
+                app.pending_theme = Some(arg.to_string());
+                app.status_message = format!("已切换主题: {}", arg);
+            } else {
+                app.status_message = format!("未知主题: {}（可用: dark, light, solarized, nord）", arg);
+            }
+        }
         // /requests：打开好友请求面板
         "requests" | "req" => {
             load_friend_requests(app, conn).await;
@@ -1058,6 +1165,8 @@ async fn do_search(app: &mut App, conn: Option<&DaemonConnection>) {
 async fn jump_to_search_result(app: &mut App, conn: Option<&DaemonConnection>) {
     if let Some(msg) = app.search_results.get(app.search_selected).cloned() {
         let cid = msg.conversation_id.clone();
+        // 保存搜索词用于高亮
+        app.highlight_query = app.search_query.clone();
         app.close_search();
 
         // 切换到对应会话
@@ -1418,6 +1527,32 @@ async fn retry_message(app: &mut App, conn: Option<&DaemonConnection>) {
 }
 
 // ─── 好友请求 ──────────────────────────────────────────────────────────────────
+
+async fn save_remark(app: &mut App, remark: &str, conn: Option<&DaemonConnection>) {
+    let contact_id = match app.selected_contact().map(|c| c.id.clone()) {
+        Some(id) => id,
+        None => return,
+    };
+    let (Some(c), Some(aid)) = (conn, app.account_id.clone()) else { return };
+    match c.send_request(
+        "contact.set_remark",
+        json!({"account_id": aid, "contact_id": contact_id, "remark": remark}),
+    ).await {
+        Ok(_) => {
+            // 本地更新
+            if let Some(idx) = app.contacts.iter().position(|c| c.id == contact_id) {
+                app.contacts[idx].remark_name = remark.to_string();
+            }
+            app.rebuild_contact_filter();
+            app.status_message = if remark.is_empty() {
+                "备注已清除".to_string()
+            } else {
+                format!("备注已设置为: {}", remark)
+            };
+        }
+        Err(e) => app.status_message = format!("设置备注失败: {}", e),
+    }
+}
 
 async fn load_friend_requests(app: &mut App, conn: Option<&DaemonConnection>) {
     let (Some(c), Some(aid)) = (conn, app.account_id.as_deref()) else { return };
@@ -1801,7 +1936,8 @@ fn handle_daemon_event(app: &mut App, method: &str, params: serde_json::Value) {
         }
         "_disconnected" => {
             app.connected = false;
-            app.status_message = "与daemon断开连接".to_string();
+            app.reconnect_attempts = 1;
+            app.status_message = "与daemon断开，正在重连...".to_string();
         }
         _ => {}
     }

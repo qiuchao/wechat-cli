@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"math/rand"
+	"strings"
 	"time"
 
 	"github.com/qiuchao/wechat-cli/daemon/logger"
@@ -183,6 +184,84 @@ func (s *MessageSimulator) sendSpecialMessage(rng *rand.Rand) {
 	}
 }
 
+// checkAndAutoReply 检查是否有匹配的自动回复规则，若有则延迟 1-3 秒后发送回复
+func (s *MessageSimulator) checkAndAutoReply(conversationID, incomingContent string) {
+	rows, err := s.db.Query(
+		`SELECT pattern, reply, match_type FROM auto_replies WHERE enabled = 1`,
+	)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+
+	type rule struct {
+		pattern, reply, matchType string
+	}
+	var matched *rule
+	lower := strings.ToLower(incomingContent)
+	for rows.Next() {
+		var r rule
+		if err := rows.Scan(&r.pattern, &r.reply, &r.matchType); err != nil {
+			continue
+		}
+		p := strings.ToLower(r.pattern)
+		hit := false
+		switch r.matchType {
+		case "prefix":
+			hit = strings.HasPrefix(lower, p)
+		case "exact":
+			hit = lower == p
+		default: // keyword
+			hit = strings.Contains(lower, p)
+		}
+		if hit {
+			cp := r
+			matched = &cp
+			break
+		}
+	}
+	if matched == nil {
+		return
+	}
+
+	replyContent := matched.reply
+	go func() {
+		// 模拟人工延迟 1-3 秒
+		time.Sleep(time.Duration(1+rand.Intn(3)) * time.Second)
+		now := time.Now().Format(time.RFC3339)
+		result, err := s.db.Exec(
+			`INSERT INTO messages (conversation_id, sender_id, sender_name, msg_type, content, is_from_self, send_status, created_at)
+			 VALUES (?, 'mock_self', '我', 'text', ?, 1, 'sent', ?)`,
+			conversationID, replyContent, now,
+		)
+		if err != nil {
+			return
+		}
+		msgID, _ := result.LastInsertId()
+		_, _ = s.db.Exec(
+			`UPDATE conversations SET last_message = ?, last_message_at = ?, updated_at = ? WHERE id = ?`,
+			replyContent, now, now, conversationID,
+		)
+		logger.Debug("Auto-reply sent", "conversation", conversationID, "reply", replyContent)
+
+		if s.broadcast != nil {
+			s.broadcast("event.new_message", map[string]interface{}{
+				"account_id": s.accountID,
+				"message": map[string]interface{}{
+					"id":              msgID,
+					"conversation_id": conversationID,
+					"sender_id":       "mock_self",
+					"sender_name":     "我",
+					"msg_type":        "text",
+					"content":         replyContent,
+					"is_from_self":    true,
+					"created_at":      now,
+				},
+			})
+		}
+	}()
+}
+
 func (s *MessageSimulator) sendRandomMessage(rng *rand.Rand) {
 	if len(s.testData.Users) == 0 {
 		return
@@ -263,5 +342,10 @@ func (s *MessageSimulator) sendRandomMessage(rng *rand.Rand) {
 				"unread_count":    unreadCount,
 			},
 		})
+	}
+
+	// 检查自动回复（仅私聊）
+	if !isGroup {
+		s.checkAndAutoReply(conversationID, content)
 	}
 }

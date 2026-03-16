@@ -167,7 +167,7 @@ fn render_contact_detail(frame: &mut Frame, area: Rect, app: &App, theme: &Theme
         .split(inner);
 
     render_contact_info(frame, layout[0], contact, theme);
-    render_contact_actions(frame, layout[1], theme);
+    render_contact_actions(frame, layout[1], app, theme);
 }
 
 fn render_contact_info(frame: &mut Frame, area: Rect, c: &Contact, theme: &Theme) {
@@ -214,23 +214,31 @@ fn render_contact_info(frame: &mut Frame, area: Rect, c: &Contact, theme: &Theme
     frame.render_widget(Paragraph::new(Text::from(lines)), area);
 }
 
-fn render_contact_actions(frame: &mut Frame, area: Rect, theme: &Theme) {
+fn render_contact_actions(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     let btn_block = Block::default()
         .borders(Borders::TOP)
         .border_style(Style::default().fg(theme.border))
         .style(Style::default().bg(theme.bg));
 
+    if let Some(ref remark_input) = app.editing_remark {
+        let line = Line::from(vec![
+            Span::styled("  备注: ", Style::default().fg(theme.title).add_modifier(Modifier::BOLD)),
+            Span::styled(remark_input.clone(), Style::default().fg(theme.fg)),
+            Span::styled("█ ", Style::default().fg(theme.title)),
+            Span::styled("Enter确认  Esc取消", Style::default().fg(theme.dim)),
+        ]);
+        frame.render_widget(Paragraph::new(line).block(btn_block), area);
+        return;
+    }
+
     let line = Line::from(vec![
-        Span::styled(
-            "  Enter ",
-            Style::default()
-                .fg(theme.title)
-                .add_modifier(Modifier::BOLD),
-        ),
+        Span::styled("  Enter ", Style::default().fg(theme.title).add_modifier(Modifier::BOLD)),
         Span::styled("发起会话", Style::default().fg(theme.fg)),
+        Span::styled("   r ", Style::default().fg(theme.title).add_modifier(Modifier::BOLD)),
+        Span::styled("设置备注", Style::default().fg(theme.fg)),
         Span::styled("   Tab ", Style::default().fg(theme.dim)),
-        Span::styled("切换焦点", Style::default().fg(theme.dim)),
-        Span::styled("   Esc / F2 ", Style::default().fg(theme.dim)),
+        Span::styled("切换", Style::default().fg(theme.dim)),
+        Span::styled("   F2/Esc ", Style::default().fg(theme.dim)),
         Span::styled("返回", Style::default().fg(theme.dim)),
     ]);
 

@@ -125,7 +125,10 @@ fn render_title_bar(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         req_badge,
         Span::styled(format!("{} ", status_icon), Style::default().fg(status_color)),
         Span::styled(account_label.to_string(), Style::default().fg(theme.fg)),
-        Span::styled("  F2 好友  F3 请求", Style::default().fg(theme.dim)),
+        Span::styled(
+            format!("  F2 好友  F3 请求  /theme {}", theme.kind.name().to_lowercase()),
+            Style::default().fg(theme.dim),
+        ),
     ]);
 
     frame.render_widget(
@@ -135,9 +138,13 @@ fn render_title_bar(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
 }
 
 fn render_status_bar(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
-    let contact_hint = match &app.contact_focus {
-        ContactFocus::List => "j/k 导航 │ 输入筛选 │ Enter 发起会话 │ Tab 切换 │ F2/Esc 返回",
-        ContactFocus::Detail => "Enter 发起会话 │ Tab 切换 │ F2/Esc 返回",
+    let contact_hint = if app.editing_remark.is_some() {
+        "输入备注名 │ Enter 保存 │ Esc 取消"
+    } else {
+        match &app.contact_focus {
+            ContactFocus::List => "j/k 导航 │ 输入筛选 │ Enter 发起会话 │ Tab 切换 │ F2/Esc 返回",
+            ContactFocus::Detail => "Enter 发起会话 │ r 设置备注 │ Tab 切换 │ F2/Esc 返回",
+        }
     };
     let hints = match (&app.view_mode, &app.input_mode, &app.focus_pane, &app.message_action) {
         (ViewMode::Contacts, _, _, _) => contact_hint,
@@ -438,6 +445,7 @@ fn render_help(frame: &mut Frame, area: Rect, theme: &Theme) {
         Line::from("  /export html   导出聊天记录（HTML）"),
         Line::from("  /sendimg <路径> 发送图片"),
         Line::from("  /sendfile <路径> 发送文件"),
+        Line::from("  /theme dark|light|solarized|nord 切换主题"),
         Line::from("  /notify on|off          开关桌面通知"),
         Line::from("  /requests               好友请求列表"),
         Line::from("  /autoreply list         自动回复规则列表"),

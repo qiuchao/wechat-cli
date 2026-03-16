@@ -57,6 +57,8 @@ func (h *Handler) HandleRequest(client *Client, req *Request) *Response {
 		return h.handleContactList(req)
 	case "contact.members":
 		return h.handleContactMembers(req)
+	case "contact.set_remark":
+		return h.handleContactSetRemark(req)
 	case "message.send_image":
 		return h.handleSendMedia(req, "image")
 	case "message.send_file":
@@ -693,6 +695,34 @@ h1{color:#333;border-bottom:2px solid #07c160;padding-bottom:8px}
 	}
 	sb.WriteString(`</body></html>`)
 	return sb.String()
+}
+
+func (h *Handler) handleContactSetRemark(req *Request) *Response {
+	var params struct {
+		AccountID string `json:"account_id"`
+		ContactID string `json:"contact_id"`
+		Remark    string `json:"remark"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return NewErrorResponse(req.ID, -32602, "Invalid params: "+err.Error())
+	}
+	accDB, err := h.db.AccountDB(params.AccountID)
+	if err != nil {
+		return NewErrorResponse(req.ID, -32000, "Database error: "+err.Error())
+	}
+	_, _ = accDB.Exec(
+		`UPDATE contacts SET remark_name = ? WHERE id = ?`,
+		params.Remark, params.ContactID,
+	)
+	// 同步更新会话显示名（如果有的话）
+	if params.Remark != "" {
+		_, _ = accDB.Exec(
+			`UPDATE conversations SET display_name = ? WHERE id = ? AND type = 'private'`,
+			params.Remark, params.ContactID,
+		)
+	}
+	logger.Debug("Contact remark set", "contact", params.ContactID, "remark", params.Remark)
+	return NewResponse(req.ID, map[string]interface{}{"ok": true})
 }
 
 // handleSendMedia 处理图片/文件发送（测试模式：路径存入 content 字段）
