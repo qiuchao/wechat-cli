@@ -1,0 +1,106 @@
+use crate::app::{format_time, App, Conversation};
+use crate::theme::Theme;
+use ratatui::layout::{Alignment, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
+use ratatui::Frame;
+use unicode_width::UnicodeWidthStr;
+
+pub fn render(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    let block = Block::default()
+        .title(" 会话 ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.border))
+        .style(Style::default().bg(theme.bg).fg(theme.fg));
+
+    if app.conversations.is_empty() {
+        let empty = Paragraph::new("暂无会话")
+            .block(block)
+            .style(Style::default().fg(theme.dim))
+            .alignment(Alignment::Center);
+        frame.render_widget(empty, area);
+        return;
+    }
+
+    let inner_width = area.width.saturating_sub(4);
+    let items: Vec<ListItem> = app
+        .conversations
+        .iter()
+        .map(|conv| make_item(conv, inner_width, theme))
+        .collect();
+
+    let list = List::new(items)
+        .block(block)
+        .highlight_style(Style::default().bg(theme.selected_bg))
+        .highlight_symbol("▸ ");
+
+    let mut state = ListState::default();
+    state.select(Some(app.selected_conversation));
+
+    frame.render_stateful_widget(list, area, &mut state);
+}
+
+fn make_item<'a>(conv: &Conversation, width: u16, theme: &Theme) -> ListItem<'a> {
+    let w = width as usize;
+    let name = &conv.display_name;
+    let name_w = UnicodeWidthStr::width(name.as_str());
+
+    let time = format_time(&conv.last_message_at);
+    let badge = if conv.unread_count > 0 {
+        format!("[{}]", conv.unread_count)
+    } else {
+        String::new()
+    };
+
+    let right_w = badge.len() + if badge.is_empty() { 0 } else { 1 } + time.len();
+    let pad = w.saturating_sub(name_w + right_w);
+
+    let name_style = if conv.unread_count > 0 {
+        Style::default()
+            .fg(theme.fg)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme.fg)
+    };
+
+    let mut spans = vec![
+        Span::styled(name.clone(), name_style),
+        Span::raw(" ".repeat(pad)),
+    ];
+    if conv.unread_count > 0 {
+        spans.push(Span::styled(
+            badge,
+            Style::default()
+                .fg(theme.unread_badge)
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::raw(" "));
+    }
+    if !time.is_empty() {
+        spans.push(Span::styled(time, Style::default().fg(theme.timestamp)));
+    }
+
+    let line1 = Line::from(spans);
+
+    let preview = truncate_str(&conv.last_message.replace('\n', " "), w);
+    let line2 = Line::from(Span::styled(preview, Style::default().fg(theme.dim)));
+
+    ListItem::new(Text::from(vec![line1, line2]))
+}
+
+fn truncate_str(s: &str, max_width: usize) -> String {
+    let limit = max_width.saturating_sub(2);
+    let mut width = 0;
+    let mut result = String::new();
+    for c in s.chars() {
+        let cw = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+        if width + cw > limit {
+            result.push_str("..");
+            return result;
+        }
+        width += cw;
+        result.push(c);
+    }
+    result
+}

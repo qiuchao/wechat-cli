@@ -1,0 +1,16 @@
+# 测试模式配置 - 无需微信登录即可开发调试
+
+[daemon]
+data_dir = "data/test"
+log_level = "debug"
+
+[api]
+host = "127.0.0.1"
+port = 8081
+
+[testing]
+enabled = true
+mock_qrcode = "TEST_MODE_QRCODE"
+auto_login = true
+data_file = "daemon/testing/testdata.json"
+message_interval = 15

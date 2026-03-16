@@ -1,0 +1,103 @@
+package storage
+
+import "database/sql"
+
+func InitMainDB(db *sql.DB) error {
+	schema := `
+	CREATE TABLE IF NOT EXISTS accounts (
+		id TEXT PRIMARY KEY,
+		name TEXT,
+		nickname TEXT,
+		wxid TEXT,
+		status TEXT DEFAULT 'offline',
+		avatar_url TEXT,
+		last_login_at TIMESTAMP,
+		created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+	);
+
+	CREATE TABLE IF NOT EXISTS settings (
+		key TEXT PRIMARY KEY,
+		value TEXT
+	);
+	`
+	_, err := db.Exec(schema)
+	return err
+}
+
+func InitAccountDB(db *sql.DB) error {
+	schema := `
+	CREATE TABLE IF NOT EXISTS contacts (
+		id TEXT PRIMARY KEY,
+		username TEXT,
+		nickname TEXT,
+		remark_name TEXT,
+		avatar_url TEXT,
+		type TEXT,
+		signature TEXT,
+		updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+	);
+
+	CREATE TABLE IF NOT EXISTS conversations (
+		id TEXT PRIMARY KEY,
+		display_name TEXT,
+		type TEXT,
+		last_message TEXT,
+		last_message_at TIMESTAMP,
+		unread_count INTEGER DEFAULT 0,
+		is_pinned INTEGER DEFAULT 0,
+		draft TEXT,
+		updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+	);
+
+	CREATE TABLE IF NOT EXISTS messages (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		conversation_id TEXT NOT NULL,
+		sender_id TEXT,
+		sender_name TEXT,
+		msg_type TEXT,
+		content TEXT,
+		media_url TEXT,
+		media_local_path TEXT,
+		reply_to_id INTEGER,
+		is_from_self INTEGER DEFAULT 0,
+		is_revoked INTEGER DEFAULT 0,
+		extra_data TEXT,
+		send_status TEXT DEFAULT 'sent',
+		created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+	);
+
+	CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages(conversation_id);
+	CREATE INDEX IF NOT EXISTS idx_messages_created_at ON messages(created_at);
+
+	CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+		content,
+		content='messages',
+		content_rowid='id'
+	);
+
+	CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+		INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
+	END;
+
+	CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+		INSERT INTO messages_fts(messages_fts, rowid, content) VALUES('delete', old.id, old.content);
+	END;
+
+	CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN
+		INSERT INTO messages_fts(messages_fts, rowid, content) VALUES('delete', old.id, old.content);
+		INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
+	END;
+
+	CREATE TABLE IF NOT EXISTS media (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		message_id INTEGER,
+		type TEXT,
+		local_path TEXT,
+		file_size INTEGER,
+		download_status TEXT DEFAULT 'pending',
+		created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+	);
+	`
+	_, err := db.Exec(schema)
+	return err
+}

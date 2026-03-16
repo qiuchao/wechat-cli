@@ -1,0 +1,333 @@
+package api
+
+import (
+	"encoding/json"
+	"fmt"
+	"time"
+
+	"github.com/qiuchao/wechat-cli/daemon/account"
+	"github.com/qiuchao/wechat-cli/daemon/config"
+	"github.com/qiuchao/wechat-cli/daemon/logger"
+	"github.com/qiuchao/wechat-cli/daemon/storage"
+)
+
+type Handler struct {
+	accountMgr *account.Manager
+	db         *storage.DBManager
+	cfg        *config.Config
+}
+
+func NewHandler(accountMgr *account.Manager, db *storage.DBManager, cfg *config.Config) *Handler {
+	return &Handler{
+		accountMgr: accountMgr,
+		db:         db,
+		cfg:        cfg,
+	}
+}
+
+func (h *Handler) HandleRequest(client *Client, req *Request) *Response {
+	switch req.Method {
+	case "ping":
+		return h.handlePing(req)
+	case "account.login":
+		return h.handleAccountLogin(req)
+	case "account.logout":
+		return h.handleAccountLogout(req)
+	case "account.list":
+		return h.handleAccountList(req)
+	case "conversation.list":
+		return h.handleConversationList(req)
+	case "conversation.messages":
+		return h.handleConversationMessages(req)
+	case "message.send_text":
+		return h.handleSendText(req, client)
+	case "contact.list":
+		return h.handleContactList(req)
+	default:
+		return NewErrorResponse(req.ID, -32601, fmt.Sprintf("Method not found: %s", req.Method))
+	}
+}
+
+func (h *Handler) handlePing(req *Request) *Response {
+	return NewResponse(req.ID, map[string]string{"message": "pong"})
+}
+
+func (h *Handler) handleAccountLogin(req *Request) *Response {
+	var params struct {
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return NewErrorResponse(req.ID, -32602, "Invalid params: "+err.Error())
+	}
+	if params.Name == "" {
+		params.Name = "default"
+	}
+
+	accountID, qrcodeURL, err := h.accountMgr.Login(params.Name)
+	if err != nil {
+		return NewErrorResponse(req.ID, -32000, "Login failed: "+err.Error())
+	}
+
+	return NewResponse(req.ID, map[string]interface{}{
+		"account_id": accountID,
+		"qrcode_url": qrcodeURL,
+	})
+}
+
+func (h *Handler) handleAccountLogout(req *Request) *Response {
+	var params struct {
+		AccountID string `json:"account_id"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return NewErrorResponse(req.ID, -32602, "Invalid params: "+err.Error())
+	}
+	if params.AccountID == "" {
+		return NewErrorResponse(req.ID, -32602, "account_id is required")
+	}
+
+	if err := h.accountMgr.Logout(params.AccountID); err != nil {
+		return NewErrorResponse(req.ID, -32000, "Logout failed: "+err.Error())
+	}
+
+	return NewResponse(req.ID, map[string]interface{}{})
+}
+
+func (h *Handler) handleAccountList(req *Request) *Response {
+	accounts := h.accountMgr.ListAccounts()
+	if accounts == nil {
+		accounts = []account.AccountInfo{}
+	}
+	return NewResponse(req.ID, map[string]interface{}{
+		"accounts": accounts,
+	})
+}
+
+func (h *Handler) handleConversationList(req *Request) *Response {
+	var params struct {
+		AccountID string `json:"account_id"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return NewErrorResponse(req.ID, -32602, "Invalid params: "+err.Error())
+	}
+	if params.AccountID == "" {
+		return NewErrorResponse(req.ID, -32602, "account_id is required")
+	}
+
+	accDB, err := h.db.AccountDB(params.AccountID)
+	if err != nil {
+		return NewErrorResponse(req.ID, -32000, "Database error: "+err.Error())
+	}
+
+	rows, err := accDB.Query(
+		`SELECT id, display_name, type, COALESCE(last_message, ''), COALESCE(last_message_at, ''), unread_count, is_pinned, COALESCE(draft, ''), COALESCE(updated_at, '')
+		 FROM conversations ORDER BY is_pinned DESC, last_message_at DESC`,
+	)
+	if err != nil {
+		return NewErrorResponse(req.ID, -32000, "Query error: "+err.Error())
+	}
+	defer rows.Close()
+
+	var conversations []map[string]interface{}
+	for rows.Next() {
+		var id, displayName, convType, lastMsg, lastMsgAt, draft, updatedAt string
+		var unreadCount, isPinned int
+		if err := rows.Scan(&id, &displayName, &convType, &lastMsg, &lastMsgAt, &unreadCount, &isPinned, &draft, &updatedAt); err != nil {
+			logger.Error("Failed to scan conversation", "err", err)
+			continue
+		}
+		conversations = append(conversations, map[string]interface{}{
+			"id":              id,
+			"display_name":    displayName,
+			"type":            convType,
+			"last_message":    lastMsg,
+			"last_message_at": lastMsgAt,
+			"unread_count":    unreadCount,
+			"is_pinned":       isPinned == 1,
+			"draft":           draft,
+			"updated_at":      updatedAt,
+		})
+	}
+
+	if conversations == nil {
+		conversations = []map[string]interface{}{}
+	}
+
+	return NewResponse(req.ID, map[string]interface{}{
+		"conversations": conversations,
+	})
+}
+
+func (h *Handler) handleConversationMessages(req *Request) *Response {
+	var params struct {
+		AccountID      string `json:"account_id"`
+		ConversationID string `json:"conversation_id"`
+		Limit          int    `json:"limit"`
+		BeforeID       int    `json:"before_id"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return NewErrorResponse(req.ID, -32602, "Invalid params: "+err.Error())
+	}
+	if params.AccountID == "" || params.ConversationID == "" {
+		return NewErrorResponse(req.ID, -32602, "account_id and conversation_id are required")
+	}
+	if params.Limit <= 0 || params.Limit > 200 {
+		params.Limit = 50
+	}
+
+	accDB, err := h.db.AccountDB(params.AccountID)
+	if err != nil {
+		return NewErrorResponse(req.ID, -32000, "Database error: "+err.Error())
+	}
+
+	var query string
+	var args []interface{}
+
+	if params.BeforeID > 0 {
+		query = `SELECT id, conversation_id, sender_id, sender_name, msg_type, COALESCE(content, ''), COALESCE(media_url, ''), COALESCE(media_local_path, ''), COALESCE(reply_to_id, 0), is_from_self, is_revoked, COALESCE(extra_data, ''), send_status, created_at
+				 FROM messages WHERE conversation_id = ? AND id < ? ORDER BY id DESC LIMIT ?`
+		args = []interface{}{params.ConversationID, params.BeforeID, params.Limit}
+	} else {
+		query = `SELECT id, conversation_id, sender_id, sender_name, msg_type, COALESCE(content, ''), COALESCE(media_url, ''), COALESCE(media_local_path, ''), COALESCE(reply_to_id, 0), is_from_self, is_revoked, COALESCE(extra_data, ''), send_status, created_at
+				 FROM messages WHERE conversation_id = ? ORDER BY id DESC LIMIT ?`
+		args = []interface{}{params.ConversationID, params.Limit}
+	}
+
+	rows, err := accDB.Query(query, args...)
+	if err != nil {
+		return NewErrorResponse(req.ID, -32000, "Query error: "+err.Error())
+	}
+	defer rows.Close()
+
+	var messages []map[string]interface{}
+	for rows.Next() {
+		var (
+			id, replyToID                                                     int
+			conversationID, senderID, senderName, msgType, content            string
+			mediaURL, mediaLocalPath, extraData, sendStatus, createdAtStr     string
+			isFromSelf, isRevoked                                             int
+		)
+		if err := rows.Scan(&id, &conversationID, &senderID, &senderName, &msgType, &content, &mediaURL, &mediaLocalPath, &replyToID, &isFromSelf, &isRevoked, &extraData, &sendStatus, &createdAtStr); err != nil {
+			logger.Error("Failed to scan message", "err", err)
+			continue
+		}
+		messages = append(messages, map[string]interface{}{
+			"id":               id,
+			"conversation_id":  conversationID,
+			"sender_id":        senderID,
+			"sender_name":      senderName,
+			"msg_type":         msgType,
+			"content":          content,
+			"media_url":        mediaURL,
+			"media_local_path": mediaLocalPath,
+			"reply_to_id":      replyToID,
+			"is_from_self":     isFromSelf == 1,
+			"is_revoked":       isRevoked == 1,
+			"extra_data":       extraData,
+			"send_status":      sendStatus,
+			"created_at":       createdAtStr,
+		})
+	}
+
+	if messages == nil {
+		messages = []map[string]interface{}{}
+	}
+
+	return NewResponse(req.ID, map[string]interface{}{
+		"messages": messages,
+	})
+}
+
+func (h *Handler) handleSendText(req *Request, client *Client) *Response {
+	var params struct {
+		AccountID      string `json:"account_id"`
+		ConversationID string `json:"conversation_id"`
+		Content        string `json:"content"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return NewErrorResponse(req.ID, -32602, "Invalid params: "+err.Error())
+	}
+	if params.AccountID == "" || params.ConversationID == "" || params.Content == "" {
+		return NewErrorResponse(req.ID, -32602, "account_id, conversation_id, and content are required")
+	}
+
+	accDB, err := h.db.AccountDB(params.AccountID)
+	if err != nil {
+		return NewErrorResponse(req.ID, -32000, "Database error: "+err.Error())
+	}
+
+	now := time.Now().Format(time.RFC3339)
+
+	result, err := accDB.Exec(
+		`INSERT INTO messages (conversation_id, sender_id, sender_name, msg_type, content, is_from_self, send_status, created_at) VALUES (?, 'mock_self', '我', 'text', ?, 1, 'sent', ?)`,
+		params.ConversationID, params.Content, now,
+	)
+	if err != nil {
+		return NewErrorResponse(req.ID, -32000, "Insert message failed: "+err.Error())
+	}
+
+	msgID, _ := result.LastInsertId()
+
+	_, _ = accDB.Exec(
+		`UPDATE conversations SET last_message = ?, last_message_at = ?, updated_at = ? WHERE id = ?`,
+		params.Content, now, now, params.ConversationID,
+	)
+
+	logger.Debug("Message sent", "account", params.AccountID, "conversation", params.ConversationID, "msg_id", msgID)
+
+	return NewResponse(req.ID, map[string]interface{}{
+		"message_id": msgID,
+	})
+}
+
+func (h *Handler) handleContactList(req *Request) *Response {
+	var params struct {
+		AccountID string `json:"account_id"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return NewErrorResponse(req.ID, -32602, "Invalid params: "+err.Error())
+	}
+	if params.AccountID == "" {
+		return NewErrorResponse(req.ID, -32602, "account_id is required")
+	}
+
+	accDB, err := h.db.AccountDB(params.AccountID)
+	if err != nil {
+		return NewErrorResponse(req.ID, -32000, "Database error: "+err.Error())
+	}
+
+	rows, err := accDB.Query(
+		`SELECT id, COALESCE(username, ''), COALESCE(nickname, ''), COALESCE(remark_name, ''), COALESCE(avatar_url, ''), COALESCE(type, ''), COALESCE(signature, ''), COALESCE(updated_at, '')
+		 FROM contacts ORDER BY nickname`,
+	)
+	if err != nil {
+		return NewErrorResponse(req.ID, -32000, "Query error: "+err.Error())
+	}
+	defer rows.Close()
+
+	var contacts []map[string]interface{}
+	for rows.Next() {
+		var id, username, nickname, remarkName, avatarURL, contactType, signature, updatedAt string
+		if err := rows.Scan(&id, &username, &nickname, &remarkName, &avatarURL, &contactType, &signature, &updatedAt); err != nil {
+			logger.Error("Failed to scan contact", "err", err)
+			continue
+		}
+		contacts = append(contacts, map[string]interface{}{
+			"id":          id,
+			"username":    username,
+			"nickname":    nickname,
+			"remark_name": remarkName,
+			"avatar_url":  avatarURL,
+			"type":        contactType,
+			"signature":   signature,
+			"updated_at":  updatedAt,
+		})
+	}
+
+	if contacts == nil {
+		contacts = []map[string]interface{}{}
+	}
+
+	return NewResponse(req.ID, map[string]interface{}{
+		"contacts": contacts,
+	})
+}

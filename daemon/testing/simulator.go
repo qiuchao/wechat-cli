@@ -1,0 +1,143 @@
+package testmode
+
+import (
+	"database/sql"
+	"math/rand"
+	"time"
+
+	"github.com/qiuchao/wechat-cli/daemon/logger"
+)
+
+var randomMessages = []string{
+	"你好啊", "在干嘛呢？", "吃饭了没", "明天有空吗？", "好的收到",
+	"哈哈哈", "今天天气不错", "周末去哪玩？", "加油💪", "晚安🌙",
+	"早上好☀️", "发个红包呗", "收到", "OK没问题", "我知道了",
+	"稍等一下", "马上到", "已经发了", "看到了", "确认一下",
+}
+
+type MessageSimulator struct {
+	interval  time.Duration
+	testData  *TestData
+	accountID string
+	db        *sql.DB
+	broadcast func(method string, params interface{})
+	stopCh    chan struct{}
+}
+
+func NewMessageSimulator(db *sql.DB, accountID string, testData *TestData, interval time.Duration, broadcast func(string, interface{})) *MessageSimulator {
+	return &MessageSimulator{
+		interval:  interval,
+		testData:  testData,
+		accountID: accountID,
+		db:        db,
+		broadcast: broadcast,
+		stopCh:    make(chan struct{}),
+	}
+}
+
+func (s *MessageSimulator) Start() {
+	go s.run()
+}
+
+func (s *MessageSimulator) Stop() {
+	close(s.stopCh)
+}
+
+func (s *MessageSimulator) run() {
+	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
+	ticker := time.NewTicker(s.interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-s.stopCh:
+			logger.Info("Message simulator stopped", "account", s.accountID)
+			return
+		case <-ticker.C:
+			s.sendRandomMessage(rng)
+		}
+	}
+}
+
+func (s *MessageSimulator) sendRandomMessage(rng *rand.Rand) {
+	if len(s.testData.Users) == 0 {
+		return
+	}
+
+	user := s.testData.Users[rng.Intn(len(s.testData.Users))]
+	content := randomMessages[rng.Intn(len(randomMessages))]
+
+	isGroup := rng.Intn(3) == 0
+	var conversationID string
+	var senderName string
+
+	if isGroup && len(s.testData.Groups) > 0 {
+		group := s.testData.Groups[rng.Intn(len(s.testData.Groups))]
+		conversationID = group.ID
+		senderName = user.Nickname
+	} else {
+		conversationID = user.ID
+		senderName = user.Nickname
+	}
+
+	now := time.Now().Format(time.RFC3339)
+
+	result, err := s.db.Exec(
+		`INSERT INTO messages (conversation_id, sender_id, sender_name, msg_type, content, is_from_self, created_at)
+		 VALUES (?, ?, ?, 'text', ?, 0, ?)`,
+		conversationID, user.ID, senderName, content, now,
+	)
+	if err != nil {
+		logger.Error("Simulator: failed to insert message", "err", err)
+		return
+	}
+
+	msgID, _ := result.LastInsertId()
+
+	_, err = s.db.Exec(
+		`UPDATE conversations SET last_message = ?, last_message_at = ?, unread_count = unread_count + 1, updated_at = ? WHERE id = ?`,
+		content, now, now, conversationID,
+	)
+	if err != nil {
+		logger.Error("Simulator: failed to update conversation", "err", err)
+		return
+	}
+
+	logger.Debug("Simulator: sent message", "from", user.ID, "conversation", conversationID, "content", content)
+
+	if s.broadcast != nil {
+		s.broadcast("event.new_message", map[string]interface{}{
+			"account_id": s.accountID,
+			"message": map[string]interface{}{
+				"id":              msgID,
+				"conversation_id": conversationID,
+				"sender_id":       user.ID,
+				"sender_name":     senderName,
+				"msg_type":        "text",
+				"content":         content,
+				"is_from_self":    false,
+				"created_at":      now,
+			},
+		})
+
+		var displayName string
+		row := s.db.QueryRow(`SELECT display_name FROM conversations WHERE id = ?`, conversationID)
+		if err := row.Scan(&displayName); err != nil {
+			displayName = conversationID
+		}
+		var unreadCount int
+		row = s.db.QueryRow(`SELECT unread_count FROM conversations WHERE id = ?`, conversationID)
+		_ = row.Scan(&unreadCount)
+
+		s.broadcast("event.conversation_updated", map[string]interface{}{
+			"account_id": s.accountID,
+			"conversation": map[string]interface{}{
+				"id":              conversationID,
+				"display_name":    displayName,
+				"last_message":    content,
+				"last_message_at": now,
+				"unread_count":    unreadCount,
+			},
+		})
+	}
+}

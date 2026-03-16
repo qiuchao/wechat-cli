@@ -1,0 +1,52 @@
+# 编译输出
+/bin/
+/build/
+/daemon/wechat-daemon
+/tui/target/
+
+# 测试二进制文件
+*.test
+
+# Go 构建缓存
+*.out
+
+# 依赖目录
+/vendor/
+
+# 运行时文件
+*.db
+*.db-shm
+*.db-wal
+*.log
+*.sock
+/data/
+/logs/*
+!/logs/README.md
+/uploads/
+/exports/
+
+# 配置文件（保留示例）
+config.toml
+!config.example.toml
+
+# IDE 和编辑器
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Rust
+/tui/Cargo.lock
+/tui/target/
+
+# AI 文档（不提交）
+/docs/IMPLEMENTATION_RECORD.md
+/docs/REFACTOR_PROPOSAL.md
+/.claude/
+
+# 临时文件
+tmp/
+temp/
+*.tmp
