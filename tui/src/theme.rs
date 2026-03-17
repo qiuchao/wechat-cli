@@ -55,46 +55,48 @@ pub struct Theme {
 
 impl Theme {
     pub fn dark() -> Self {
+        // 深色主题：以深蓝黑为底，选中用明显蓝色，确保各层级对比度清晰
         Self {
             kind: ThemeKind::Dark,
-            bg: Color::Rgb(30, 30, 46),
-            fg: Color::Rgb(205, 214, 244),
-            border: Color::Rgb(88, 91, 112),
-            title: Color::Rgb(137, 180, 250),
-            selected_bg: Color::Rgb(69, 71, 90),
-            selected_fg: Color::Rgb(205, 214, 244),
-            unread_badge: Color::Rgb(243, 139, 168),
-            self_msg_bg: Color::Rgb(49, 50, 68),
-            other_msg_bg: Color::Rgb(30, 30, 46),
-            input_bg: Color::Rgb(49, 50, 68),
-            input_fg: Color::Rgb(205, 214, 244),
-            status_online: Color::Rgb(166, 227, 161),
-            status_offline: Color::Rgb(243, 139, 168),
-            dim: Color::Rgb(108, 112, 134),
-            timestamp: Color::Rgb(108, 112, 134),
-            pinned_bg: Color::Rgb(45, 50, 68),
+            bg:           Color::Rgb(22,  22,  34 ),  // 深蓝黑底色
+            fg:           Color::Rgb(218, 220, 236),  // 近白带冷色调
+            border:       Color::Rgb(65,  68,  90 ),  // 可见边框
+            title:        Color::Rgb(100, 180, 255),  // 亮蓝标题/高亮
+            selected_bg:  Color::Rgb(38,  82,  152),  // 明显蓝色选中——与底色色相差异大
+            selected_fg:  Color::Rgb(255, 255, 255),
+            unread_badge: Color::Rgb(240, 80,  95 ),  // 红色徽标
+            self_msg_bg:  Color::Rgb(32,  32,  50 ),
+            other_msg_bg: Color::Rgb(22,  22,  34 ),
+            input_bg:     Color::Rgb(32,  32,  50 ),
+            input_fg:     Color::Rgb(218, 220, 236),
+            status_online:  Color::Rgb(100, 210, 120),
+            status_offline: Color::Rgb(240, 80,  95 ),
+            dim:       Color::Rgb(108, 114, 142),     // 次要文字，明显可读
+            timestamp: Color::Rgb(108, 114, 142),
+            pinned_bg: Color::Rgb(40,  46,  75 ),     // 置顶：明显比底色更蓝
         }
     }
 
     pub fn light() -> Self {
+        // 浅色主题：纯白底，深色文字，选中用明显蓝色块
         Self {
             kind: ThemeKind::Light,
-            bg: Color::Rgb(255, 255, 255),
-            fg: Color::Rgb(40, 40, 40),
-            border: Color::Rgb(180, 180, 180),
-            title: Color::Rgb(30, 100, 200),
-            selected_bg: Color::Rgb(220, 230, 245),
-            selected_fg: Color::Rgb(40, 40, 40),
-            unread_badge: Color::Rgb(220, 50, 50),
-            self_msg_bg: Color::Rgb(245, 248, 255),
-            other_msg_bg: Color::Rgb(255, 255, 255),
-            input_bg: Color::Rgb(248, 248, 248),
-            input_fg: Color::Rgb(40, 40, 40),
-            status_online: Color::Rgb(50, 160, 80),
-            status_offline: Color::Rgb(200, 50, 50),
-            dim: Color::Rgb(150, 150, 150),
-            timestamp: Color::Rgb(150, 150, 150),
-            pinned_bg: Color::Rgb(225, 235, 255),
+            bg:           Color::Rgb(250, 250, 255),  // 近白底色
+            fg:           Color::Rgb(28,  32,  50 ),  // 近黑冷色文字
+            border:       Color::Rgb(172, 178, 205),  // 浅灰边框
+            title:        Color::Rgb(35,  95,  205),  // 深蓝标题
+            selected_bg:  Color::Rgb(178, 212, 255),  // 明显蓝色选中
+            selected_fg:  Color::Rgb(20,  28,  50 ),
+            unread_badge: Color::Rgb(205, 38,  55 ),  // 红色徽标
+            self_msg_bg:  Color::Rgb(240, 244, 255),
+            other_msg_bg: Color::Rgb(250, 250, 255),
+            input_bg:     Color::Rgb(240, 242, 252),
+            input_fg:     Color::Rgb(28,  32,  50 ),
+            status_online:  Color::Rgb(35,  150, 65 ),
+            status_offline: Color::Rgb(200, 38,  50 ),
+            dim:       Color::Rgb(118, 126, 155),     // 次要文字，对比度 ≥ 3.5:1
+            timestamp: Color::Rgb(118, 126, 155),
+            pinned_bg: Color::Rgb(220, 232, 255),     // 淡蓝置顶，明显区别于白底
         }
     }
 
@@ -121,24 +123,26 @@ impl Theme {
     }
 
     pub fn nord() -> Self {
+        // Nord 调色板，修正关键对比度问题：
+        //   原 selected_bg == border（完全一样），dim 与 bg 相差极小
         Self {
             kind: ThemeKind::Nord,
-            bg: Color::Rgb(46, 52, 64),
-            fg: Color::Rgb(216, 222, 233),
-            border: Color::Rgb(67, 76, 94),
-            title: Color::Rgb(136, 192, 208),
-            selected_bg: Color::Rgb(67, 76, 94),
-            selected_fg: Color::Rgb(236, 239, 244),
-            unread_badge: Color::Rgb(191, 97, 106),
-            self_msg_bg: Color::Rgb(59, 66, 82),
-            other_msg_bg: Color::Rgb(46, 52, 64),
-            input_bg: Color::Rgb(59, 66, 82),
-            input_fg: Color::Rgb(216, 222, 233),
-            status_online: Color::Rgb(163, 190, 140),
-            status_offline: Color::Rgb(191, 97, 106),
-            dim: Color::Rgb(76, 86, 106),
-            timestamp: Color::Rgb(76, 86, 106),
-            pinned_bg: Color::Rgb(59, 70, 92),
+            bg:           Color::Rgb(46,  52,  64 ),  // Nord Polar Night #2E3440
+            fg:           Color::Rgb(236, 239, 244),  // Nord Snow Storm #ECEFF4（最亮雪）
+            border:       Color::Rgb(76,  86,  106),  // Nord Polar Night #4C566A
+            title:        Color::Rgb(136, 192, 208),  // Nord Frost #88C0D0
+            selected_bg:  Color::Rgb(94,  129, 172),  // Nord Frost #5E81AC——明显蓝色选中
+            selected_fg:  Color::Rgb(236, 239, 244),
+            unread_badge: Color::Rgb(191, 97,  106),  // Nord Aurora Red
+            self_msg_bg:  Color::Rgb(59,  66,  82 ),
+            other_msg_bg: Color::Rgb(46,  52,  64 ),
+            input_bg:     Color::Rgb(59,  66,  82 ),
+            input_fg:     Color::Rgb(236, 239, 244),
+            status_online:  Color::Rgb(163, 190, 140), // Nord Aurora Green
+            status_offline: Color::Rgb(191, 97,  106),
+            dim:       Color::Rgb(118, 132, 160),     // 比原 (76,86,106) 亮很多，明显可读
+            timestamp: Color::Rgb(118, 132, 160),
+            pinned_bg: Color::Rgb(67,  80,  108),     // 比 bg 更蓝，置顶明显区分
         }
     }
 

@@ -188,8 +188,8 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         "输入备注名 │ Enter 保存 │ Esc 取消"
     } else {
         match &app.contact_focus {
-            ContactFocus::List => "j/k 导航 │ 1全部 2好友 3群 4公众号 │ 输入筛选 │ Enter 发起会话 │ Tab 切换",
-            ContactFocus::Detail => "Enter 发起会话 │ r 设置备注 │ Tab 切换 │ F2/Esc 返回",
+            ContactFocus::List => "j/k 导航 │ 1全部 2好友 3群 4公众号 │ 输入筛选 │ Enter 发起会话 │ Ctrl+E 备注 │ Tab 切换",
+            ContactFocus::Detail => "Enter 发起会话 │ Ctrl+E 设置备注 │ Tab 切换 │ F2/Esc 返回",
         }
     };
     let hints = match (&app.view_mode, &app.input_mode, &app.focus_pane, &app.message_action) {
@@ -620,7 +620,7 @@ fn render_help(frame: &mut Frame, area: Rect, theme: &Theme) {
         Line::from("  Backspace   删除筛选词"),
         Line::from("  Tab         切换列表/详情焦点"),
         Line::from("  Enter       发起与该好友的会话"),
-        Line::from("  r           设置好友备注"),
+        Line::from("  Ctrl+E      设置好友备注"),
         Line::from("  F2 / Esc    返回会话界面"),
         Line::from(""),
         Line::from(Span::styled(

@@ -1,4 +1,4 @@
-use crate::app::{format_date_label, format_time, parse_timestamp_secs, App, FocusPane, InputMode, MentionState, Message, MessageAction, MSG_SCROLL_BOTTOM, SendStatus, ViewMode};
+use crate::app::{format_date_label, format_time, App, FocusPane, InputMode, MentionState, Message, MessageAction, MSG_SCROLL_BOTTOM, SendStatus, ViewMode};
 use crate::theme::Theme;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -156,9 +156,11 @@ fn render_messages(
     // 构建全部消息行（无虚拟裁剪，滚动靠行偏移实现）
     let multi_selected_all: std::collections::HashSet<usize> = app.multi_selected.iter().copied().collect();
 
+    let msg_focused = app.view_mode == ViewMode::Chat && app.focus_pane == FocusPane::MessageList;
+    let effective_selected = if msg_focused { app.selected_message } else { None };
     let (mut all_lines, mut start_lines) = build_message_lines(
         &app.messages,
-        app.selected_message,
+        effective_selected,
         app.unread_marker_index,
         &multi_selected_all,
         app.multi_select_mode,
@@ -254,8 +256,13 @@ fn render_input(
     border_color: Color,
 ) {
     let is_editing = app.view_mode == ViewMode::Chat && app.input_mode == InputMode::Editing;
+    let input_focused = app.view_mode == ViewMode::Chat
+        && (app.focus_pane == FocusPane::InputBox || is_editing);
 
     let active_border = if is_editing { theme.title } else { border_color };
+
+    // 未聚焦时与主背景保持一致，聚焦/编辑时用输入框专属背景
+    let effective_input_bg = if input_focused { theme.input_bg } else { theme.bg };
 
     // 标题显示当前行/总行数（多行时）
     let total_lines = app.input_lines.len();
@@ -281,12 +288,12 @@ fn render_input(
             .title(Span::styled(title, Style::default().fg(theme.dim)))
             .borders(Borders::ALL)
             .border_style(Style::default().fg(active_border))
-            .style(Style::default().bg(theme.input_bg))
+            .style(Style::default().bg(effective_input_bg))
     } else {
         Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(active_border))
-            .style(Style::default().bg(theme.input_bg))
+            .style(Style::default().bg(effective_input_bg))
     };
 
     if !is_editing && app.input_is_empty() {
@@ -324,7 +331,7 @@ fn render_input(
         )));
     }
 
-    let style = Style::default().fg(theme.input_fg).bg(theme.input_bg);
+    let style = Style::default().fg(theme.input_fg).bg(effective_input_bg);
     for raw_line in &app.input_lines[scroll..end] {
         lines.push(Line::from(Span::styled(raw_line.clone(), style)));
     }
@@ -533,15 +540,16 @@ fn build_message_lines<'a>(
     width: u16,
     highlight_query: &str,
 ) -> (Vec<Line<'a>>, Vec<usize>) {
-    // 同天内超过此秒数则插入时间分割线（5 分钟）
-    const TIME_GAP_SECS: i64 = 5 * 60;
+    // 同天内每隔此条数插入一次时间提示
+    const SAME_DAY_INTERVAL: usize = 50;
 
     let mut lines = Vec::new();
     // 每条消息在 lines 里的起始行号（在插入该消息的第一行前记录）
     let mut start_lines: Vec<usize> = Vec::with_capacity(messages.len());
     let w = width as usize;
     let mut last_date = String::new();
-    let mut last_ts: i64 = 0;
+    // 当天已显示过的消息计数（自上次日期/时间分割线后）
+    let mut same_day_count: usize = 0;
 
     for (idx, msg) in messages.iter().enumerate() {
         let is_selected = selected_message == Some(idx);
@@ -562,32 +570,22 @@ fn build_message_lines<'a>(
             )));
         }
 
-        let cur_ts = parse_timestamp_secs(&msg.created_at);
         let date_label = format_date_label(&msg.created_at);
         let date_changed = !date_label.is_empty() && date_label != last_date;
-        let time_gap = cur_ts > 0 && last_ts > 0 && (cur_ts - last_ts) >= TIME_GAP_SECS;
 
         if date_changed {
-            // 跨天：显示日期标签（今天 / 昨天 / M月D日 / YYYY-MM-DD）
+            // 跨天：只显示日期（今天 / 昨天 / M月D日 / YYYY-MM-DD），不附加时间
             last_date = date_label.clone();
-            let time_str = format_time(&msg.created_at);
-            let label = if time_str.is_empty() {
-                date_label.clone()
-            } else {
-                format!("{} {}", date_label, time_str)
-            };
-            push_time_separator(&mut lines, &label, w, false);
-        } else if time_gap {
-            // 同天内超过 5 分钟：只显示 HH:MM
-            let time_str = format_time(&msg.created_at);
-            if !time_str.is_empty() {
-                push_time_separator(&mut lines, &time_str, w, true);
+            same_day_count = 0;
+            push_time_separator(&mut lines, &date_label, w, false);
+        } else if same_day_count > 0 && same_day_count % SAME_DAY_INTERVAL == 0 {
+            // 同天内每 SAME_DAY_INTERVAL 条插入一次日期提示（与跨天规则相同）
+            if !last_date.is_empty() {
+                push_time_separator(&mut lines, &last_date, w, true);
             }
         }
 
-        if cur_ts > 0 {
-            last_ts = cur_ts;
-        }
+        same_day_count += 1;
 
         // 记录该消息在 lines 中的起始行号
         start_lines.push(lines.len());

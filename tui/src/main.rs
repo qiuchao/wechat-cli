@@ -93,7 +93,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else if let Some(kind) = ThemeKind::from_str(&config.theme) {
         Theme::from_kind(&kind)
     } else {
-        Theme::dark()
+        Theme::solarized()
     };
     if let Some(ref custom) = config.custom_theme {
         theme.apply_custom(custom);
@@ -571,10 +571,46 @@ async fn handle_key_conv_list(
             app.running = false;
         }
         KeyCode::Esc if app.view_mode == ViewMode::Chat => app.close_chat(),
-        KeyCode::Char('j') | KeyCode::Down => app.move_conversation_down(),
-        KeyCode::Char('k') | KeyCode::Up => app.move_conversation_up(),
-        KeyCode::PageDown => app.move_conversation_page_down(10),
-        KeyCode::PageUp => app.move_conversation_page_up(10),
+        KeyCode::Char('j') | KeyCode::Down => {
+            app.move_conversation_down();
+            if app.view_mode == ViewMode::Chat {
+                save_current_draft(app, conn).await;
+                app.open_conversation();
+                app.focus_pane = FocusPane::ConversationList;
+                load_messages(app, conn).await;
+                mark_read(app, conn).await;
+            }
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            app.move_conversation_up();
+            if app.view_mode == ViewMode::Chat {
+                save_current_draft(app, conn).await;
+                app.open_conversation();
+                app.focus_pane = FocusPane::ConversationList;
+                load_messages(app, conn).await;
+                mark_read(app, conn).await;
+            }
+        }
+        KeyCode::PageDown => {
+            app.move_conversation_page_down(10);
+            if app.view_mode == ViewMode::Chat {
+                save_current_draft(app, conn).await;
+                app.open_conversation();
+                app.focus_pane = FocusPane::ConversationList;
+                load_messages(app, conn).await;
+                mark_read(app, conn).await;
+            }
+        }
+        KeyCode::PageUp => {
+            app.move_conversation_page_up(10);
+            if app.view_mode == ViewMode::Chat {
+                save_current_draft(app, conn).await;
+                app.open_conversation();
+                app.focus_pane = FocusPane::ConversationList;
+                load_messages(app, conn).await;
+                mark_read(app, conn).await;
+            }
+        }
         KeyCode::Char('?') => app.show_help = true,
         KeyCode::Char('/') => {
             // 会话列表的 / 也进入命令模式，与聊天界面一致
@@ -610,6 +646,7 @@ async fn handle_key_conv_list(
             save_current_draft(app, conn).await;
             app.open_conversation();
             load_messages(app, conn).await;
+            app.select_last_message();
             mark_read(app, conn).await;
         }
         _ => {}
@@ -664,12 +701,13 @@ async fn handle_key_contacts(
         (_, KeyCode::Enter) | (ContactFocus::Detail, KeyCode::Char('i')) => {
             open_contact_chat(app, conn).await;
         }
-        // r：编辑备注名
-        (ContactFocus::Detail, KeyCode::Char('r')) => {
+        // Ctrl+E：编辑备注名（无论焦点在列表还是详情，都触发；不占用字母过滤）
+        (_, KeyCode::Char('e')) if modifiers.contains(KeyModifiers::CONTROL) => {
             let current_remark = app.selected_contact()
                 .map(|c| c.remark_name.clone())
                 .unwrap_or_default();
             app.editing_remark = Some(current_remark);
+            app.contact_focus = ContactFocus::Detail;
         }
         // 1/2/3/4：分类过滤（全部/好友/群/公众号）
         (ContactFocus::List, KeyCode::Char('1')) => {

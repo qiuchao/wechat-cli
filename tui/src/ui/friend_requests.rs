@@ -2,7 +2,7 @@ use crate::app::{App, FriendRequest};
 use crate::theme::Theme;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
+use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
 use ratatui::Frame;
 
@@ -41,15 +41,23 @@ fn render_list(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         return;
     }
 
-    let items: Vec<ListItem> = app
-        .friend_requests
+    let selected = app.friend_request_selected;
+    let reqs = &app.friend_requests;
+    let total_reqs = reqs.len();
+    let inner_width = area.width.saturating_sub(4) as usize;
+    let items: Vec<ListItem> = reqs
         .iter()
-        .map(|r| make_request_item(r, theme))
+        .enumerate()
+        .map(|(i, r)| {
+            let is_selected = i == selected;
+            let has_next = i + 1 < total_reqs;
+            make_request_item(r, theme, inner_width, is_selected, has_next)
+        })
         .collect();
 
     let list = List::new(items)
         .block(block)
-        .highlight_style(Style::default().bg(theme.selected_bg).add_modifier(Modifier::BOLD))
+        .highlight_style(Style::default())
         .highlight_symbol("▸ ");
 
     let mut state = ListState::default();
@@ -57,21 +65,33 @@ fn render_list(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     frame.render_stateful_widget(list, area, &mut state);
 }
 
-fn make_request_item<'a>(req: &FriendRequest, theme: &Theme) -> ListItem<'a> {
+fn make_request_item<'a>(
+    req: &FriendRequest,
+    theme: &Theme,
+    width: usize,
+    is_selected: bool,
+    has_next: bool,
+) -> ListItem<'a> {
     let (status_icon, status_color) = match req.status.as_str() {
         "agreed" => ("✓", Color::Rgb(166, 227, 161)),
         "rejected" => ("✗", Color::Rgb(243, 139, 168)),
         _ => ("?", Color::Rgb(249, 226, 175)),
     };
 
+    let row_bg = if is_selected { theme.selected_bg } else { theme.bg };
+
     let line1 = Line::from(vec![
         Span::styled(
             format!(" {} ", status_icon),
-            Style::default().fg(status_color).add_modifier(Modifier::BOLD),
+            Style::default().fg(status_color).bg(row_bg).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             req.from_name.clone(),
-            Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+            Style::default().fg(theme.fg).bg(row_bg).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            " ".repeat(width.saturating_sub(4 + req.from_name.chars().count())),
+            Style::default().bg(row_bg),
         ),
     ]);
     let hello = if req.hello_msg.is_empty() {
@@ -79,12 +99,24 @@ fn make_request_item<'a>(req: &FriendRequest, theme: &Theme) -> ListItem<'a> {
     } else {
         req.hello_msg.chars().take(25).collect::<String>()
     };
-    let line2 = Line::from(Span::styled(
-        format!("   {}", hello),
-        Style::default().fg(theme.dim),
-    ));
+    let hello_text = format!("   {}", hello);
+    let hello_fill = width.saturating_sub(hello_text.chars().count());
+    let line2 = Line::from(vec![
+        Span::styled(hello_text, Style::default().fg(theme.dim).bg(row_bg)),
+        Span::styled(" ".repeat(hello_fill), Style::default().bg(row_bg)),
+    ]);
 
-    ListItem::new(ratatui::text::Text::from(vec![line1, line2]))
+    let sep = if has_next {
+        let sep_bg = if is_selected { theme.bg } else { theme.bg };
+        Line::from(Span::styled(
+            "─".repeat(width),
+            Style::default().fg(theme.border).bg(sep_bg),
+        ))
+    } else {
+        Line::from("")
+    };
+
+    ListItem::new(Text::from(vec![line1, line2, sep]))
 }
 
 fn render_detail(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {

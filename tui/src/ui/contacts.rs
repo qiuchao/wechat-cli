@@ -225,14 +225,26 @@ fn render_contact_detail(frame: &mut Frame, area: Rect, app: &App, theme: &Theme
         return;
     }
 
-    // 分区：信息区 + 操作提示
-    let layout = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(0), Constraint::Length(3)])
-        .split(inner);
+    // 备注编辑模式：底部显示输入行，信息区让出 1 行
+    if let Some(ref remark_input) = app.editing_remark {
+        let info_area = Rect { height: inner.height.saturating_sub(1), ..inner };
+        let input_area = Rect {
+            y: inner.y + inner.height.saturating_sub(1),
+            height: 1,
+            ..inner
+        };
+        render_contact_info(frame, info_area, contact, theme);
+        let line = Line::from(vec![
+            Span::styled(" 备注: ", Style::default().fg(theme.title).add_modifier(Modifier::BOLD)),
+            Span::styled(remark_input.clone(), Style::default().fg(theme.fg)),
+            Span::styled("█", Style::default().fg(theme.title)),
+            Span::styled("  Enter 保存  Esc 取消", Style::default().fg(theme.dim)),
+        ]);
+        frame.render_widget(Paragraph::new(line).style(Style::default().bg(theme.selected_bg)), input_area);
+        return;
+    }
 
-    render_contact_info(frame, layout[0], contact, theme);
-    render_contact_actions(frame, layout[1], app, theme);
+    render_contact_info(frame, inner, contact, theme);
 }
 
 fn render_contact_info(frame: &mut Frame, area: Rect, c: &Contact, theme: &Theme) {
@@ -278,11 +290,26 @@ fn render_contact_info(frame: &mut Frame, area: Rect, c: &Contact, theme: &Theme
     let field_style = Style::default().fg(theme.dim);
     let value_style = Style::default().fg(theme.fg);
 
+    // 所有标签中最宽的显示宽度（微信号=6列），用于右对齐
+    const LABEL_COLS: usize = 6;
+
+    // 生成右对齐标签 span：左侧固定 2 空格缩进 + 填充空格 + 标签 + 右侧 2 空格
+    let label_span = |label: &str| -> Span<'static> {
+        let lw = UnicodeWidthStr::width(label);
+        let pad = LABEL_COLS.saturating_sub(lw);
+        Span::styled(
+            format!("  {}{label}  ", " ".repeat(pad)),
+            field_style,
+        )
+    };
+    // 签名/更新 等无值字段的标签缩进（与有值字段对齐）
+    let indent = format!("  {}  ", " ".repeat(LABEL_COLS));
+
     macro_rules! field_line {
         ($label:expr, $val:expr) => {
             if !$val.is_empty() {
                 lines.push(Line::from(vec![
-                    Span::styled(format!("  {:>6}  ", $label), field_style),
+                    label_span($label),
                     Span::styled($val.to_string(), value_style),
                 ]));
             }
@@ -296,7 +323,7 @@ fn render_contact_info(frame: &mut Frame, area: Rect, c: &Contact, theme: &Theme
     field_line!("微信号", &c.username);
     if !sex_label.is_empty() {
         lines.push(Line::from(vec![
-            Span::styled(format!("  {:>6}  ", "性别"), field_style),
+            label_span("性别"),
             Span::styled(sex_label.to_string(), value_style),
         ]));
     }
@@ -311,17 +338,17 @@ fn render_contact_info(frame: &mut Frame, area: Rect, c: &Contact, theme: &Theme
         field_line!("地区", &region);
     }
     lines.push(Line::from(vec![
-        Span::styled(format!("  {:>6}  ", "类型"), field_style),
+        label_span("类型"),
         Span::styled(type_label.to_string(), value_style),
     ]));
     if !c.signature.is_empty() {
         lines.push(Line::from(""));
         lines.push(Line::from(vec![
-            Span::styled("  签名  ".to_string(), field_style),
+            label_span("签名"),
         ]));
         for sig_line in c.signature.lines() {
             lines.push(Line::from(vec![
-                Span::styled("          ".to_string(), value_style),
+                Span::styled(indent.clone(), field_style),
                 Span::styled(sig_line.to_string(), Style::default().fg(theme.fg).add_modifier(Modifier::ITALIC)),
             ]));
         }
@@ -329,7 +356,7 @@ fn render_contact_info(frame: &mut Frame, area: Rect, c: &Contact, theme: &Theme
     if !c.updated_at.is_empty() {
         lines.push(Line::from(""));
         lines.push(Line::from(vec![
-            Span::styled(format!("  {:>6}  ", "更新"), field_style),
+            label_span("更新"),
             Span::styled(c.updated_at.chars().take(16).collect::<String>(), Style::default().fg(theme.dim)),
         ]));
     }
@@ -337,33 +364,3 @@ fn render_contact_info(frame: &mut Frame, area: Rect, c: &Contact, theme: &Theme
     frame.render_widget(Paragraph::new(Text::from(lines)), area);
 }
 
-fn render_contact_actions(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
-    let btn_block = Block::default()
-        .borders(Borders::TOP)
-        .border_style(Style::default().fg(theme.border))
-        .style(Style::default().bg(theme.bg));
-
-    if let Some(ref remark_input) = app.editing_remark {
-        let line = Line::from(vec![
-            Span::styled("  备注: ", Style::default().fg(theme.title).add_modifier(Modifier::BOLD)),
-            Span::styled(remark_input.clone(), Style::default().fg(theme.fg)),
-            Span::styled("█ ", Style::default().fg(theme.title)),
-            Span::styled("Enter确认  Esc取消", Style::default().fg(theme.dim)),
-        ]);
-        frame.render_widget(Paragraph::new(line).block(btn_block), area);
-        return;
-    }
-
-    let line = Line::from(vec![
-        Span::styled("  Enter ", Style::default().fg(theme.title).add_modifier(Modifier::BOLD)),
-        Span::styled("发起会话", Style::default().fg(theme.fg)),
-        Span::styled("   r ", Style::default().fg(theme.title).add_modifier(Modifier::BOLD)),
-        Span::styled("设置备注", Style::default().fg(theme.fg)),
-        Span::styled("   Tab ", Style::default().fg(theme.dim)),
-        Span::styled("切换", Style::default().fg(theme.dim)),
-        Span::styled("   F2/Esc ", Style::default().fg(theme.dim)),
-        Span::styled("返回", Style::default().fg(theme.dim)),
-    ]);
-
-    frame.render_widget(Paragraph::new(line).block(btn_block), area);
-}

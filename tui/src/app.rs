@@ -241,6 +241,8 @@ pub struct App {
 
     pub conversations: Vec<Conversation>,
     pub selected_conversation: usize,
+    /// 会话列表非置顶区域的行级滚动偏移，由渲染层读写
+    pub conv_non_pinned_scroll: std::cell::Cell<usize>,
 
     pub current_conversation_id: Option<String>,
     pub current_conversation_name: String,
@@ -403,6 +405,7 @@ impl App {
             account_status: "offline".to_string(),
             conversations: Vec::new(),
             selected_conversation: 0,
+            conv_non_pinned_scroll: std::cell::Cell::new(0),
             current_conversation_id: None,
             current_conversation_name: String::new(),
             messages: Vec::new(),
@@ -500,6 +503,15 @@ impl App {
         }
     }
 
+    pub fn select_last_message(&mut self) {
+        if !self.messages.is_empty() {
+            self.selected_message = Some(self.messages.len() - 1);
+            self.ensure_selected_visible();
+        } else {
+            self.selected_message = None;
+        }
+    }
+
     pub fn cycle_focus_forward(&mut self) {
         if self.view_mode != ViewMode::Chat {
             return;
@@ -507,7 +519,7 @@ impl App {
         self.message_action = MessageAction::None;
         self.focus_pane = match self.focus_pane {
             FocusPane::ConversationList => {
-                self.selected_message = None;
+                self.select_last_message();
                 self.input_mode = InputMode::Normal;
                 FocusPane::MessageList
             }
@@ -538,7 +550,7 @@ impl App {
             }
             FocusPane::InputBox => {
                 self.input_mode = InputMode::Normal;
-                self.selected_message = None;
+                self.select_last_message();
                 FocusPane::MessageList
             }
         };
@@ -1294,7 +1306,20 @@ impl App {
     pub fn handle_new_message(&mut self, msg: Message) {
         if let Some(ref current_id) = self.current_conversation_id {
             if msg.conversation_id == *current_id {
+                // 记录推送前的末尾索引
+                let prev_last = self.messages.len().saturating_sub(1);
                 self.messages.push(msg);
+                let new_last = self.messages.len() - 1;
+
+                // 如果当前在底部跟随模式（scroll 哨兵），或 selected_message 已经是上一条末尾，
+                // 则自动把选中光标推进到最新消息
+                let at_bottom = self.message_scroll >= MSG_SCROLL_BOTTOM;
+                let was_at_last = self.selected_message == Some(prev_last);
+                if self.selected_message.is_some() && (at_bottom || was_at_last) {
+                    self.selected_message = Some(new_last);
+                    // 保持底部对齐
+                    self.message_scroll = MSG_SCROLL_BOTTOM;
+                }
             }
         }
     }
@@ -1313,8 +1338,16 @@ impl App {
             } else {
                 conv.display_name.clone()
             };
+            // 保留本地的置顶/静音状态：daemon 的 conversation_updated 事件
+            // 不一定携带这两个字段，#[serde(default)] 会默认为 false，
+            // 如果直接覆盖会把用户设置的置顶/静音清掉。
+            // 只有当 daemon 明确说 true 时才接受新值，否则沿用本地状态。
+            let is_pinned = existing.is_pinned || conv.is_pinned;
+            let is_muted  = existing.is_muted  || conv.is_muted;
             *existing = conv;
             existing.display_name = name;
+            existing.is_pinned = is_pinned;
+            existing.is_muted  = is_muted;
         } else {
             self.conversations.push(conv);
         }

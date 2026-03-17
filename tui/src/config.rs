@@ -23,7 +23,7 @@ pub struct TuiConfig {
 
 fn default_daemon_host() -> String { "127.0.0.1".to_string() }
 fn default_daemon_port() -> u16 { 8081 }
-fn default_theme() -> String { "dark".to_string() }
+fn default_theme() -> String { "solarized".to_string() }
 fn default_input_max_lines() -> usize { 20 }
 
 #[derive(Debug, Clone, Deserialize)]

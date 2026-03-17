@@ -8,12 +8,14 @@ build-daemon:
 	@echo "Building daemon..."
 	@mkdir -p bin
 	cd daemon && CGO_ENABLED=1 go build -tags "fts5" -ldflags="-s -w" -o ../bin/wechat-daemon .
+	@codesign --sign - bin/wechat-daemon 2>/dev/null || true
 
 build-tui:
 	@echo "Building TUI..."
 	@mkdir -p bin
 	cd tui && cargo build --release
 	@cp -f tui/target/release/wechat-tui bin/
+	@codesign --sign - bin/wechat-tui 2>/dev/null || true
 
 clean:
 	rm -rf bin/
