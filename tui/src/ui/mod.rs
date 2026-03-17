@@ -714,7 +714,7 @@ fn render_qrcode_overlay(frame: &mut Frame, area: Rect, app: &App, theme: &Theme
     };
     let qr_lines: Vec<&str> = qr_text.lines().collect();
     let qr_w = qr_lines.first().map(|l| l.chars().count()).unwrap_or(0) as u16 + 4;
-    let qr_h = qr_lines.len() as u16 + 5;
+    let qr_h = qr_lines.len() as u16 + 6;
 
     let pop_w = qr_w.min(area.width.saturating_sub(4));
     let pop_h = qr_h.min(area.height.saturating_sub(2));
@@ -724,34 +724,90 @@ fn render_qrcode_overlay(frame: &mut Frame, area: Rect, app: &App, theme: &Theme
 
     frame.render_widget(Clear, pop_area);
 
+    let (title, hint_text, hint_fg) = match app.qrcode_status.as_str() {
+        "scanned" => (
+            " 已扫码 - 请在手机上确认 ",
+            "",
+            Color::Yellow,
+        ),
+        "confirmed" => (
+            " 登录确认中... ",
+            "",
+            Color::Green,
+        ),
+        _ => (
+            " 扫描二维码登录 ",
+            "请使用微信扫码  |  Esc 关闭",
+            Color::DarkGray,
+        ),
+    };
+
+    let border_color = match app.qrcode_status.as_str() {
+        "scanned" => Color::Yellow,
+        "confirmed" => Color::Green,
+        _ => theme.title,
+    };
+
     let block = Block::default()
-        .title(" 扫描二维码登录 ")
+        .title(title)
         .title_alignment(Alignment::Center)
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.title))
+        .border_style(Style::default().fg(border_color))
         .style(Style::default().bg(Color::White).fg(Color::Black));
 
     let inner = block.inner(pop_area);
     frame.render_widget(block, pop_area);
 
-    let mut content_lines: Vec<Line> = qr_lines
-        .iter()
-        .map(|l| {
-            Line::from(Span::styled(
-                format!(" {} ", l),
-                Style::default().fg(Color::Black).bg(Color::White),
-            ))
-        })
-        .collect();
+    let show_qr = app.qrcode_status != "scanned";
 
-    content_lines.push(Line::from(""));
-    content_lines.push(Line::from(Span::styled(
-        "请使用微信扫码登录",
-        Style::default()
-            .fg(Color::DarkGray)
-            .bg(Color::White)
-            .add_modifier(Modifier::BOLD),
-    )));
+    let mut content_lines: Vec<Line> = if show_qr {
+        qr_lines
+            .iter()
+            .map(|l| {
+                Line::from(Span::styled(
+                    format!(" {} ", l),
+                    Style::default().fg(Color::Black).bg(Color::White),
+                ))
+            })
+            .collect()
+    } else {
+        let blank_h = qr_lines.len();
+        let mut lines = Vec::new();
+        let pad = blank_h / 2;
+        for _ in 0..pad {
+            lines.push(Line::from(""));
+        }
+        lines.push(Line::from(Span::styled(
+            "✓ 扫码成功",
+            Style::default()
+                .fg(Color::Green)
+                .bg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "请在手机微信上点击「登录」",
+            Style::default()
+                .fg(Color::Yellow)
+                .bg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        )));
+        for _ in lines.len()..blank_h {
+            lines.push(Line::from(""));
+        }
+        lines
+    };
+
+    if !hint_text.is_empty() {
+        content_lines.push(Line::from(""));
+        content_lines.push(Line::from(Span::styled(
+            hint_text,
+            Style::default()
+                .fg(hint_fg)
+                .bg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
 
     frame.render_widget(
         Paragraph::new(content_lines)

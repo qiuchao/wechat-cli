@@ -12,3 +12,7 @@ type UserInfo struct {
 	Nickname string
 	WxID     string
 }
+
+type SendTextFunc func(conversationID, text string) error
+type SendImageFunc func(conversationID, imagePath string) error
+type SendFileFunc func(conversationID, filePath string) error

@@ -1,0 +1,31 @@
+# WeChat CLI 生产环境配置
+# 真实微信登录，Web 登录模式，端口 8082
+
+[daemon]
+data_dir = "~/.wechat-cli-prod"
+log_level = "info"
+
+[api]
+host = "127.0.0.1"
+port = 8082
+
+# 关闭测试模式，使用真实微信
+[testing]
+enabled = false
+mock_qrcode = ""
+auto_login = false
+data_file = ""
+message_interval = 0
+
+# 登录配置：Web 模式（不开 Desktop），热登录 + PushLogin 免扫码
+[login]
+hot_login_enabled = true
+hot_storage_file = "~/.wechat-cli-prod/hot_storage.json"
+push_login_enabled = true
+desktop_mode = false
+
+# 媒体下载
+[media]
+download_dir = "~/.wechat-cli-prod/media"
+concurrency = 3
+auto_download = true

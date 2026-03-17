@@ -9,9 +9,23 @@ log_level = "info"
 host = "127.0.0.1"
 port = 8081
 
+# 测试模式配置 - 设为 true 使用 MockBot，false 使用真实微信
 [testing]
 enabled = false
 mock_qrcode = "TEST_MODE_QRCODE"
 auto_login = true
 data_file = "daemon/testing/testdata.json"
 message_interval = 30
+
+# 登录配置
+[login]
+hot_login_enabled = true            # 热登录：重启后免扫码
+hot_storage_file = "~/.wechat-cli/hot_storage.json"
+push_login_enabled = true           # PushLogin：利用已有会话免扫码
+desktop_mode = true                 # Desktop 模式（推荐开启）
+
+# 媒体下载配置
+[media]
+download_dir = "~/.wechat-cli/media"
+concurrency = 3                     # 并发下载数
+auto_download = true                # 自动下载收到的媒体

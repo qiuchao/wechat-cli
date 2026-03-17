@@ -1,0 +1,7 @@
+# WeChat TUI 生产环境配置
+# 对应 daemon 端口 8082
+
+daemon_host = "127.0.0.1"
+daemon_port = 8082
+theme = "dark"
+input_max_lines = 20

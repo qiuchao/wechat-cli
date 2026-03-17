@@ -14,3 +14,13 @@ mock_qrcode = "TEST_MODE_QRCODE"
 auto_login = true
 data_file = "daemon/testing/testdata.json"
 message_interval = 15
+
+[login]
+hot_login_enabled = false
+push_login_enabled = false
+desktop_mode = false
+
+[media]
+download_dir = "data/test/media"
+concurrency = 1
+auto_download = false

@@ -8,10 +8,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/eatmoreapple/openwechat"
 	"github.com/qiuchao/wechat-cli/daemon/config"
 	"github.com/qiuchao/wechat-cli/daemon/logger"
 	"github.com/qiuchao/wechat-cli/daemon/storage"
 	testmode "github.com/qiuchao/wechat-cli/daemon/testing"
+	"github.com/qiuchao/wechat-cli/daemon/wechat"
 )
 
 type BroadcastServer interface {
@@ -33,7 +35,9 @@ type AccountContext struct {
 	WxID      string
 	Status    string
 	Bot       BotInterface
+	RealBot   *wechat.RealBot
 	simulator *testmode.MessageSimulator
+	downloader *wechat.MediaDownloader
 }
 
 type Manager struct {
@@ -58,13 +62,14 @@ func (m *Manager) SetServer(s BroadcastServer) {
 	m.server = s
 }
 
+func (m *Manager) IsTestMode() bool {
+	return m.cfg.Testing.Enabled
+}
 
-// migrateToFixedAccountID 将旧的时间戳格式账号（acc_<timestamp>）迁移到固定 ID acc_test。
-// 只在测试模式下执行，保证历史数据在升级后不丢失。
+// migrateToFixedAccountID migrates old timestamp-format accounts (acc_<timestamp>) to fixed acc_test.
 func (m *Manager) migrateToFixedAccountID() {
 	const fixedID = "acc_test"
 
-	// 查出所有非 acc_test 的旧时间戳账号
 	rows, err := m.db.MainDB().Query(
 		`SELECT id, name, nickname, wxid FROM accounts WHERE id != ? AND id LIKE 'acc_%'`, fixedID,
 	)
@@ -84,7 +89,6 @@ func (m *Manager) migrateToFixedAccountID() {
 		return
 	}
 
-	// 检查 acc_test 是否已存在
 	var existingCount int
 	_ = m.db.MainDB().QueryRow(`SELECT COUNT(*) FROM accounts WHERE id = ?`, fixedID).Scan(&existingCount)
 
@@ -95,44 +99,42 @@ func (m *Manager) migrateToFixedAccountID() {
 		oldDBPath := filepath.Join(accountsDir, old.id+".db")
 
 		if existingCount == 0 {
-			// 把旧文件重命名为 acc_test.db
 			newDBPath := filepath.Join(accountsDir, fixedID+".db")
 			if _, err := os.Stat(oldDBPath); err == nil {
 				if err := os.Rename(oldDBPath, newDBPath); err == nil {
-					// 顺带重命名 wal/shm
 					_ = os.Rename(oldDBPath+"-wal", newDBPath+"-wal")
 					_ = os.Rename(oldDBPath+"-shm", newDBPath+"-shm")
 					logger.Info("Migrated account db", "from", old.id, "to", fixedID)
 				}
 			}
-			// 在 main.db 里插入 acc_test 记录
 			_, _ = m.db.MainDB().Exec(
 				`INSERT OR IGNORE INTO accounts (id, name, nickname, wxid, status, created_at) VALUES (?, ?, ?, ?, 'online', ?)`,
 				fixedID, old.name, old.nickname, old.wxid, time.Now().Format(time.RFC3339),
 			)
 			existingCount = 1
 		} else {
-			// acc_test 已存在，旧数据库直接丢弃（内容只是测试种子数据，用户真实数据在acc_test里）
 			_ = os.Remove(oldDBPath)
 			_ = os.Remove(oldDBPath + "-wal")
 			_ = os.Remove(oldDBPath + "-shm")
 		}
 
-		// 删除旧的 main.db 记录
 		_, _ = m.db.MainDB().Exec(`DELETE FROM accounts WHERE id = ?`, old.id)
 		logger.Info("Removed old account record", "id", old.id)
-
 	}
 }
 
-// RestoreAccounts 在测试模式下恢复 main.db 里已有的账号，
-// 确保账号数据库里有测试数据并启动消息模拟器。
+// RestoreAccounts restores accounts from main.db on startup.
+// In test mode: creates mock bot + message simulator.
+// In real mode: marks previously online accounts for re-login.
 func (m *Manager) RestoreAccounts() {
-	if !m.cfg.Testing.Enabled {
+	if m.cfg.Testing.Enabled {
+		m.restoreTestAccounts()
 		return
 	}
+	m.restoreRealAccounts()
+}
 
-	// 将旧的时间戳账号 ID 迁移到固定的 acc_test
+func (m *Manager) restoreTestAccounts() {
 	m.migrateToFixedAccountID()
 
 	rows, err := m.db.MainDB().Query(
@@ -162,7 +164,6 @@ func (m *Manager) RestoreAccounts() {
 			continue
 		}
 
-		// 检查是否为空库（contacts 为空则认为数据未初始化）
 		var cnt int
 		_ = accDB.QueryRow(`SELECT COUNT(*) FROM contacts`).Scan(&cnt)
 		if cnt == 0 {
@@ -173,7 +174,6 @@ func (m *Manager) RestoreAccounts() {
 			}
 		}
 
-		// 更新状态为 online
 		_, _ = m.db.MainDB().Exec(
 			`UPDATE accounts SET status = 'online' WHERE id = ?`, id,
 		)
@@ -205,7 +205,66 @@ func (m *Manager) RestoreAccounts() {
 		ctx.simulator = sim
 		sim.Start()
 
-		logger.Info("RestoreAccounts: restored account", "id", id)
+		logger.Info("RestoreAccounts: restored test account", "id", id)
+	}
+}
+
+func (m *Manager) restoreRealAccounts() {
+	rows, err := m.db.MainDB().Query(
+		`SELECT id, name, nickname, wxid FROM accounts WHERE status = 'online'`,
+	)
+	if err != nil {
+		logger.Error("RestoreAccounts: query failed", "err", err)
+		return
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var id, name, nickname, wxid string
+		if err := rows.Scan(&id, &name, &nickname, &wxid); err != nil {
+			continue
+		}
+		// Mark as needing re-login; user or push-login will handle reconnection
+		_, _ = m.db.MainDB().Exec(
+			`UPDATE accounts SET status = 'reconnecting' WHERE id = ?`, id,
+		)
+		logger.Info("RestoreAccounts: real account marked for reconnection", "id", id, "name", name)
+
+		go m.attemptAutoRelogin(id, name, nickname, wxid)
+	}
+}
+
+func (m *Manager) attemptAutoRelogin(accountID, name, nickname, wxid string) {
+	if !m.cfg.Login.PushLoginEnabled && !m.cfg.Login.HotLoginEnabled {
+		logger.Info("Auto re-login disabled, account needs manual login", "id", accountID)
+		return
+	}
+
+	logger.Info("Attempting auto re-login", "id", accountID)
+
+	realBot := wechat.NewRealBot(m.cfg)
+
+	accDB, err := m.db.AccountDB(accountID)
+	if err != nil {
+		logger.Error("Auto re-login: open account db failed", "id", accountID, "err", err)
+		return
+	}
+
+	m.mu.RLock()
+	server := m.server
+	m.mu.RUnlock()
+
+	m.setupRealBotCallbacks(realBot, accountID, name, accDB, server)
+
+	if err := realBot.Login(); err != nil {
+		logger.Warn("Auto re-login failed, account offline", "id", accountID, "err", err)
+		_, _ = m.db.MainDB().Exec(`UPDATE accounts SET status = 'offline' WHERE id = ?`, accountID)
+		if server != nil {
+			server.BroadcastEvent("event.account_status", map[string]interface{}{
+				"account_id": accountID,
+				"status":     "offline",
+			})
+		}
 	}
 }
 
@@ -213,11 +272,379 @@ func (m *Manager) Login(name string) (accountID string, qrcodeURL string, err er
 	if m.cfg.Testing.Enabled {
 		return m.testLogin(name)
 	}
-	return "", "", fmt.Errorf("real WeChat login not implemented yet")
+	return m.realLogin(name)
+}
+
+func (m *Manager) realLogin(name string) (string, string, error) {
+	accountID := fmt.Sprintf("acc_%d", time.Now().UnixMilli())
+
+	_, err := m.db.MainDB().Exec(
+		`INSERT OR IGNORE INTO accounts (id, name, nickname, wxid, status, created_at) VALUES (?, ?, '', '', 'logging_in', ?)`,
+		accountID, name, time.Now().Format(time.RFC3339),
+	)
+	if err != nil {
+		return "", "", fmt.Errorf("create account record: %w", err)
+	}
+
+	accDB, err := m.db.AccountDB(accountID)
+	if err != nil {
+		return "", "", fmt.Errorf("init account db: %w", err)
+	}
+
+	realBot := wechat.NewRealBot(m.cfg)
+
+	qrcodeCh := make(chan string, 1)
+
+	m.mu.RLock()
+	server := m.server
+	m.mu.RUnlock()
+
+	realBot.OnQrCode = func(qrcodeURL string) {
+		select {
+		case qrcodeCh <- qrcodeURL:
+		default:
+		}
+		if server != nil {
+			server.BroadcastEvent("event.login_qrcode", map[string]interface{}{
+				"account_id": accountID,
+				"qrcode_url": qrcodeURL,
+			})
+		}
+	}
+
+	m.setupRealBotCallbacks(realBot, accountID, name, accDB, server)
+
+	ctx := &AccountContext{
+		ID:      accountID,
+		Name:    name,
+		Status:  "logging_in",
+		Bot:     realBot,
+		RealBot: realBot,
+	}
+
+	if m.cfg.Media.AutoDownload {
+		mediaDir := config.ExpandPath(m.cfg.Media.DownloadDir)
+		ctx.downloader = wechat.NewMediaDownloader(mediaDir, m.cfg.Media.Concurrency)
+	}
+
+	m.mu.Lock()
+	m.accounts[accountID] = ctx
+	m.mu.Unlock()
+
+	go func() {
+		if err := realBot.Login(); err != nil {
+			logger.Error("Real WeChat login failed", "err", err)
+			m.mu.Lock()
+			ctx.Status = "login_failed"
+			m.mu.Unlock()
+			_, _ = m.db.MainDB().Exec(`UPDATE accounts SET status = 'login_failed' WHERE id = ?`, accountID)
+			if server != nil {
+				server.BroadcastEvent("event.account_status", map[string]interface{}{
+					"account_id": accountID,
+					"status":     "login_failed",
+					"error":      err.Error(),
+				})
+			}
+		}
+	}()
+
+	// Wait for QR code URL (with timeout)
+	select {
+	case url := <-qrcodeCh:
+		return accountID, url, nil
+	case <-time.After(30 * time.Second):
+		// If push/hot login succeeds, no QR code is needed
+		m.mu.RLock()
+		status := ctx.Status
+		m.mu.RUnlock()
+		if status == "online" {
+			return accountID, "", nil
+		}
+		return accountID, "", nil
+	}
+}
+
+func (m *Manager) setupRealBotCallbacks(realBot *wechat.RealBot, accountID, name string, accDB *sql.DB, server BroadcastServer) {
+	realBot.OnScanned = func() {
+		if server != nil {
+			server.BroadcastEvent("event.login_scanned", map[string]interface{}{
+				"account_id": accountID,
+			})
+		}
+	}
+
+	realBot.OnConfirmed = func() {
+		if server != nil {
+			server.BroadcastEvent("event.login_confirmed", map[string]interface{}{
+				"account_id": accountID,
+			})
+		}
+	}
+
+	realBot.OnLogin = func(user UserInfo) {
+		m.mu.Lock()
+		ctx, ok := m.accounts[accountID]
+		if ok {
+			ctx.Nickname = user.Nickname
+			ctx.WxID = user.WxID
+			ctx.Status = "online"
+			ctx.RealBot = realBot
+			ctx.Bot = realBot
+		}
+		m.mu.Unlock()
+
+		_, _ = m.db.MainDB().Exec(
+			`UPDATE accounts SET status = 'online', nickname = ?, wxid = ?, last_login_at = ? WHERE id = ?`,
+			user.Nickname, user.WxID, time.Now().Format(time.RFC3339), accountID,
+		)
+
+		m.syncContactsAndGroups(realBot, accountID, accDB)
+
+		if server != nil {
+			server.BroadcastEvent("event.account_status", map[string]interface{}{
+				"account_id": accountID,
+				"status":     "online",
+				"nickname":   user.Nickname,
+				"wxid":       user.WxID,
+			})
+		}
+		logger.Info("Real account logged in", "account", accountID, "nickname", user.Nickname)
+	}
+
+	realBot.OnLogout = func() {
+		m.mu.Lock()
+		if ctx, ok := m.accounts[accountID]; ok {
+			ctx.Status = "offline"
+			if ctx.downloader != nil {
+				ctx.downloader.Stop()
+			}
+		}
+		delete(m.accounts, accountID)
+		m.mu.Unlock()
+
+		_, _ = m.db.MainDB().Exec(`UPDATE accounts SET status = 'offline' WHERE id = ?`, accountID)
+
+		if server != nil {
+			server.BroadcastEvent("event.account_status", map[string]interface{}{
+				"account_id": accountID,
+				"status":     "offline",
+			})
+		}
+		logger.Info("Real account logged out", "account", accountID)
+	}
+
+	realBot.OnMessage = func(msg *wechat.WeChatMessage) {
+		m.handleRealMessage(accountID, accDB, msg, server)
+	}
+
+	realBot.OnFriendAdd = func(msg *openwechat.Message) {
+		logger.Info("Friend add request received", "account", accountID)
+		now := time.Now().Format(time.RFC3339)
+		senderInfo, err := msg.Sender()
+		fromID := ""
+		fromName := "未知用户"
+		if err == nil && senderInfo != nil {
+			fromID = senderInfo.UserName
+			fromName = senderInfo.NickName
+		}
+		realBot.StoreFriendRequest(fromID, msg)
+		result, dbErr := accDB.Exec(
+			`INSERT INTO friend_requests (from_id, from_name, hello_msg, status, created_at) VALUES (?, ?, ?, 'pending', ?)`,
+			fromID, fromName, msg.Content, now,
+		)
+		if dbErr != nil {
+			logger.Error("Failed to insert friend request", "err", dbErr)
+			return
+		}
+		reqID, _ := result.LastInsertId()
+		if server != nil {
+			server.BroadcastEvent("event.friend_request", map[string]interface{}{
+				"account_id": accountID,
+				"request": map[string]interface{}{
+					"id":        reqID,
+					"from_id":   fromID,
+					"from_name": fromName,
+					"hello_msg": msg.Content,
+					"status":    "pending",
+				},
+			})
+		}
+	}
+}
+
+func (m *Manager) syncContactsAndGroups(realBot *wechat.RealBot, accountID string, accDB *sql.DB) {
+	now := time.Now().Format(time.RFC3339)
+
+	friends, err := realBot.Friends()
+	if err != nil {
+		logger.Error("Failed to sync friends", "account", accountID, "err", err)
+	} else {
+		for _, f := range friends {
+			remarkName := f.RemarkName
+			if remarkName == "" {
+				remarkName = f.NickName
+			}
+			_, _ = accDB.Exec(
+				`INSERT OR REPLACE INTO contacts (id, username, nickname, remark_name, avatar_url, signature, sex, province, city, type, updated_at)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'friend', ?)`,
+				f.UserName, f.UserName, f.NickName, remarkName, f.HeadImgUrl, f.Signature, f.Sex, f.Province, f.City, now,
+			)
+			_, _ = accDB.Exec(
+				`INSERT OR IGNORE INTO conversations (id, display_name, type, unread_count, updated_at) VALUES (?, ?, 'private', 0, ?)`,
+				f.UserName, remarkName, now,
+			)
+		}
+		logger.Info("Friends synced", "account", accountID, "count", len(friends))
+	}
+
+	groups, err := realBot.Groups()
+	if err != nil {
+		logger.Error("Failed to sync groups", "account", accountID, "err", err)
+	} else {
+		for _, g := range groups {
+			_, _ = accDB.Exec(
+				`INSERT OR IGNORE INTO conversations (id, display_name, type, unread_count, updated_at) VALUES (?, ?, 'group', 0, ?)`,
+				g.UserName, g.NickName, now,
+			)
+			_, _ = accDB.Exec(
+				`UPDATE conversations SET display_name = ?, updated_at = ? WHERE id = ?`,
+				g.NickName, now, g.UserName,
+			)
+		}
+		logger.Info("Groups synced", "account", accountID, "count", len(groups))
+	}
+}
+
+func (m *Manager) handleRealMessage(accountID string, accDB *sql.DB, msg *wechat.WeChatMessage, server BroadcastServer) {
+	now := time.Now().Format(time.RFC3339)
+
+	var conversationID string
+	if msg.IsGroup {
+		conversationID = msg.GroupID
+	} else if msg.IsSelf {
+		conversationID = msg.ToUserName
+	} else {
+		conversationID = msg.FromUserName
+	}
+
+	msgType := string(msg.MsgType)
+	content := msg.Content
+
+	result, err := accDB.Exec(
+		`INSERT INTO messages (conversation_id, sender_id, sender_name, msg_type, content, is_from_self, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		conversationID, msg.SenderID, msg.SenderNickname, msgType, content,
+		boolToInt(msg.IsSelf), now,
+	)
+	if err != nil {
+		logger.Error("Failed to insert real message", "err", err)
+		return
+	}
+	msgID, _ := result.LastInsertId()
+
+	displayContent := content
+	switch msg.MsgType {
+	case wechat.MsgTypeImage:
+		displayContent = "[图片]"
+	case wechat.MsgTypeVoice:
+		displayContent = "[语音]"
+	case wechat.MsgTypeVideo:
+		displayContent = "[视频]"
+	case wechat.MsgTypeFile:
+		displayContent = "[文件]"
+	case wechat.MsgTypeLocation:
+		displayContent = "[位置]"
+	case wechat.MsgTypeCard:
+		displayContent = "[名片]"
+	case wechat.MsgTypeRedPacket:
+		displayContent = "[红包]"
+	case wechat.MsgTypeTransfer:
+		displayContent = "[转账]"
+	case wechat.MsgTypeEmoticon:
+		displayContent = "[表情]"
+	case wechat.MsgTypeTickle:
+		displayContent = content
+	}
+
+	if !msg.IsSelf {
+		_, _ = accDB.Exec(
+			`UPDATE conversations SET last_message = ?, last_message_at = ?, unread_count = unread_count + 1, updated_at = ? WHERE id = ?`,
+			displayContent, now, now, conversationID,
+		)
+	} else {
+		_, _ = accDB.Exec(
+			`UPDATE conversations SET last_message = ?, last_message_at = ?, updated_at = ? WHERE id = ?`,
+			displayContent, now, now, conversationID,
+		)
+	}
+
+	// Auto-download media
+	if msg.RawMsg != nil && (msg.MsgType == wechat.MsgTypeImage || msg.MsgType == wechat.MsgTypeVoice ||
+		msg.MsgType == wechat.MsgTypeVideo || msg.MsgType == wechat.MsgTypeFile) {
+		m.mu.RLock()
+		ctx, ok := m.accounts[accountID]
+		m.mu.RUnlock()
+		if ok && ctx.downloader != nil {
+			ctx.downloader.DownloadAsync(msg.RawMsg, msgType, accountID, func(localPath string, fileSize int64, dlErr error) {
+				if dlErr != nil {
+					logger.Error("Media download failed", "msg_id", msgID, "err", dlErr)
+					return
+				}
+				_, _ = accDB.Exec(
+					`UPDATE messages SET media_local_path = ? WHERE id = ?`, localPath, msgID,
+				)
+				_, _ = accDB.Exec(
+					`INSERT INTO media (message_id, type, local_path, file_size, download_status) VALUES (?, ?, ?, ?, 'done')`,
+					msgID, msgType, localPath, fileSize,
+				)
+				logger.Debug("Media saved", "msg_id", msgID, "path", localPath)
+			})
+		}
+	}
+
+	if server != nil {
+		server.BroadcastEvent("event.new_message", map[string]interface{}{
+			"account_id": accountID,
+			"message": map[string]interface{}{
+				"id":              msgID,
+				"conversation_id": conversationID,
+				"sender_id":       msg.SenderID,
+				"sender_name":     msg.SenderNickname,
+				"msg_type":        msgType,
+				"content":         content,
+				"is_from_self":    msg.IsSelf,
+				"created_at":      now,
+			},
+		})
+
+		var displayName string
+		row := accDB.QueryRow(`SELECT display_name FROM conversations WHERE id = ?`, conversationID)
+		_ = row.Scan(&displayName)
+		var unreadCount int
+		row = accDB.QueryRow(`SELECT unread_count FROM conversations WHERE id = ?`, conversationID)
+		_ = row.Scan(&unreadCount)
+
+		server.BroadcastEvent("event.conversation_updated", map[string]interface{}{
+			"account_id": accountID,
+			"conversation": map[string]interface{}{
+				"id":              conversationID,
+				"display_name":    displayName,
+				"last_message":    displayContent,
+				"last_message_at": now,
+				"unread_count":    unreadCount,
+			},
+		})
+	}
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 func (m *Manager) testLogin(name string) (string, string, error) {
-	// 测试模式使用固定账号ID，保证重启后数据持久化到同一个数据库
 	accountID := "acc_test"
 
 	_, err := m.db.MainDB().Exec(
@@ -227,7 +654,6 @@ func (m *Manager) testLogin(name string) (string, string, error) {
 	if err != nil {
 		return "", "", fmt.Errorf("create account record: %w", err)
 	}
-	// 每次登录更新状态，但不重置数据
 	_, _ = m.db.MainDB().Exec(`UPDATE accounts SET status = 'logging_in' WHERE id = ?`, accountID)
 
 	accDB, err := m.db.AccountDB(accountID)
@@ -313,7 +739,6 @@ func (m *Manager) testLogin(name string) (string, string, error) {
 func (m *Manager) insertTestData(db *sql.DB, td *testmode.TestData) error {
 	now := time.Now().Format(time.RFC3339)
 
-	// 检查是否已有消息数据，有则跳过测试消息插入（避免重启后重复写入）
 	var msgCount int
 	_ = db.QueryRow(`SELECT COUNT(*) FROM messages`).Scan(&msgCount)
 	skipMessages := msgCount > 0
@@ -338,7 +763,6 @@ func (m *Manager) insertTestData(db *sql.DB, td *testmode.TestData) error {
 		if err != nil {
 			return fmt.Errorf("insert conversation %s: %w", u.ID, err)
 		}
-		// 只更新显示名和时间，保留 is_pinned/is_muted 等用户设置
 		_, _ = db.Exec(
 			`UPDATE conversations SET display_name = ?, updated_at = ? WHERE id = ?`,
 			u.Nickname, now, u.ID,
@@ -412,6 +836,12 @@ func (m *Manager) Logout(accountID string) error {
 	if ctx.simulator != nil {
 		ctx.simulator.Stop()
 	}
+	if ctx.downloader != nil {
+		ctx.downloader.Stop()
+	}
+	if ctx.Bot != nil {
+		ctx.Bot.Logout()
+	}
 	ctx.Status = "offline"
 	delete(m.accounts, accountID)
 	server := m.server
@@ -459,4 +889,95 @@ func (m *Manager) GetAccount(accountID string) (*AccountContext, bool) {
 	defer m.mu.RUnlock()
 	ctx, ok := m.accounts[accountID]
 	return ctx, ok
+}
+
+// SendText sends a text message via real WeChat bot.
+func (m *Manager) SendText(accountID, conversationID, text string) error {
+	m.mu.RLock()
+	ctx, ok := m.accounts[accountID]
+	m.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("account not found: %s", accountID)
+	}
+	if ctx.RealBot == nil {
+		return nil
+	}
+	return ctx.RealBot.SendTextByUsername(conversationID, text)
+}
+
+// SendImage sends an image via real WeChat bot.
+func (m *Manager) SendImage(accountID, conversationID, imagePath string) error {
+	m.mu.RLock()
+	ctx, ok := m.accounts[accountID]
+	m.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("account not found: %s", accountID)
+	}
+	if ctx.RealBot == nil {
+		return nil
+	}
+	return ctx.RealBot.SendImageByUsername(conversationID, imagePath)
+}
+
+// SendFile sends a file via real WeChat bot.
+func (m *Manager) SendFile(accountID, conversationID, filePath string) error {
+	m.mu.RLock()
+	ctx, ok := m.accounts[accountID]
+	m.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("account not found: %s", accountID)
+	}
+	if ctx.RealBot == nil {
+		return nil
+	}
+	return ctx.RealBot.SendFileByUsername(conversationID, filePath)
+}
+
+func (m *Manager) SendVideo(accountID, conversationID, videoPath string) error {
+	m.mu.RLock()
+	ctx, ok := m.accounts[accountID]
+	m.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("account not found: %s", accountID)
+	}
+	if ctx.RealBot == nil {
+		return nil
+	}
+	return ctx.RealBot.SendVideoByUsername(conversationID, videoPath)
+}
+
+func (m *Manager) AgreeFriendRequest(accountID, fromID string) error {
+	m.mu.RLock()
+	ctx, ok := m.accounts[accountID]
+	m.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("account not found: %s", accountID)
+	}
+	if ctx.RealBot == nil {
+		return nil
+	}
+	return ctx.RealBot.AgreeFriendRequest(fromID)
+}
+
+func (m *Manager) InviteToGroup(accountID, groupID string, friendIDs []string) error {
+	m.mu.RLock()
+	ctx, ok := m.accounts[accountID]
+	m.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("account not found: %s", accountID)
+	}
+	if ctx.RealBot == nil {
+		return nil
+	}
+	return ctx.RealBot.InviteToGroup(groupID, friendIDs)
+}
+
+func (m *Manager) FileHelperID(accountID string) string {
+	m.mu.RLock()
+	ctx, ok := m.accounts[accountID]
+	m.mu.RUnlock()
+	if !ok || ctx.RealBot == nil {
+		return "filehelper"
+	}
+	return ctx.RealBot.FileHelper()
 }

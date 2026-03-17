@@ -13,6 +13,7 @@ type Config struct {
 	API     APIConfig     `toml:"api"`
 	Testing TestingConfig `toml:"testing"`
 	Login   LoginConfig   `toml:"login"`
+	Media   MediaConfig   `toml:"media"`
 }
 
 type DaemonConfig struct {
@@ -40,6 +41,12 @@ type LoginConfig struct {
 	DesktopMode      bool   `toml:"desktop_mode"`
 }
 
+type MediaConfig struct {
+	DownloadDir  string `toml:"download_dir"`
+	Concurrency  int    `toml:"concurrency"`
+	AutoDownload bool   `toml:"auto_download"`
+}
+
 func DefaultConfig() *Config {
 	return &Config{
 		Daemon: DaemonConfig{
@@ -61,7 +68,12 @@ func DefaultConfig() *Config {
 			HotLoginEnabled:  true,
 			HotStorageFile:   "~/.wechat-cli/hot_storage.json",
 			PushLoginEnabled: true,
-			DesktopMode:      false,
+			DesktopMode:      true,
+		},
+		Media: MediaConfig{
+			DownloadDir:  "~/.wechat-cli/media",
+			Concurrency:  3,
+			AutoDownload: true,
 		},
 	}
 }
@@ -76,6 +88,8 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 	cfg.Daemon.DataDir = ExpandPath(cfg.Daemon.DataDir)
+	cfg.Login.HotStorageFile = ExpandPath(cfg.Login.HotStorageFile)
+	cfg.Media.DownloadDir = ExpandPath(cfg.Media.DownloadDir)
 	return cfg, nil
 }
 

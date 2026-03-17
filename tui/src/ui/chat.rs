@@ -729,7 +729,12 @@ fn build_message_lines<'a>(
                 "video" => "  [视频]",
                 "voice" => "  [语音]",
                 "file" => "  [文件]",
-                "sticker" => "  [表情]",
+                "sticker" | "emoticon" => "  [表情]",
+                "location" => "  [位置]",
+                "card" => "  [名片]",
+                "redpacket" => "  [🧧红包]",
+                "transfer" => "  [💰转账]",
+                "tickle" => "  [拍一拍]",
                 _ => "  [消息]",
             };
             let hint_w = UnicodeWidthStr::width(type_hint);

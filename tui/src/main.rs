@@ -74,7 +74,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
 
-    let config = TuiConfig::default();
+    // 解析命令行参数：--config <path>  --port <port>
+    let args: Vec<String> = std::env::args().collect();
+    let config_path = args.windows(2)
+        .find(|w| w[0] == "--config")
+        .map(|w| w[1].as_str());
+    let port_override = args.windows(2)
+        .find(|w| w[0] == "--port")
+        .and_then(|w| w[1].parse::<u16>().ok());
+
+    let mut config = TuiConfig::load(config_path);
+    if let Some(port) = port_override {
+        config.daemon_port = port;
+    }
     // 读取上次保存的主题
     let tui_state = TuiState::load();
     let mut theme = if let Some(kind) = ThemeKind::from_str(&tui_state.theme) {
@@ -188,7 +200,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         .get("account_id")
                         .and_then(|v| v.as_str())
                         .map(String::from);
-                    app.status_message = "正在登录...".to_string();
+                    if let Some(url) = result.get("qrcode_url").and_then(|v| v.as_str()) {
+                        if !url.is_empty() {
+                            app.qrcode_text = generate_qrcode_text(url);
+                            app.qrcode_status = "waiting".to_string();
+                            app.status_message = "请用微信扫描二维码登录（Esc 关闭）".to_string();
+                        } else {
+                            app.status_message = "正在登录（免扫码）...".to_string();
+                        }
+                    } else {
+                        app.status_message = "正在登录...".to_string();
+                    }
                 }
                 Err(e) => {
                     app.status_message = format!("登录失败: {}", e);
@@ -256,6 +278,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     && key.modifiers.contains(KeyModifiers::CONTROL)
                 {
                     app.running = false;
+                } else if app.qrcode_text.is_some() && key.code == KeyCode::Esc {
+                    app.qrcode_text = None;
+                    app.status_message = "二维码已关闭".to_string();
                 } else if app.show_help {
                     app.show_help = false;
                 } else {
@@ -551,6 +576,10 @@ async fn handle_key_conv_list(
         KeyCode::Char('f') if modifiers.contains(KeyModifiers::CONTROL) => {
             app.open_search(false);
         }
+        // Ctrl+P：命令面板
+        KeyCode::Char('p') if modifiers.contains(KeyModifiers::CONTROL) => {
+            app.start_command();
+        }
         KeyCode::F(2) => app.open_contacts(),
         // F3：好友请求
         KeyCode::F(3) => {
@@ -776,8 +805,12 @@ async fn handle_key_msg_list(
         KeyCode::Char('/') if app.selected_message.is_none() => {
             app.start_command();
         }
-        KeyCode::Char('f') if modifiers.contains(KeyModifiers::CONTROL) => {
+        KeyCode::Char('f') if modifiers.contains(KeyModifiers::CONTROL) && app.selected_message.is_none() => {
             app.open_search(app.current_conversation_id.is_some());
+        }
+        // Ctrl+P：命令面板
+        KeyCode::Char('p') if modifiers.contains(KeyModifiers::CONTROL) => {
+            app.start_command();
         }
         KeyCode::Char('k') | KeyCode::Up => {
             app.move_message_up();
@@ -823,6 +856,16 @@ async fn handle_key_msg_list(
         KeyCode::Char('I') => load_conv_info(app, conn).await,
         // y：直接复制当前选中消息文本
         KeyCode::Char('y') if app.selected_message.is_some() => copy_message_text(app),
+        // Ctrl+R：快速引用回复选中消息
+        KeyCode::Char('r') if modifiers.contains(KeyModifiers::CONTROL) && app.selected_message.is_some() => {
+            app.start_reply();
+            app.input_mode = InputMode::Editing;
+            app.focus_pane = FocusPane::InputBox;
+        }
+        // Ctrl+F：转发选中消息（有选中时转发，无选中时搜索）
+        KeyCode::Char('f') if modifiers.contains(KeyModifiers::CONTROL) && app.selected_message.is_some() => {
+            app.start_forward();
+        }
         // o：打开媒体文件（图片/文件/视频）
         KeyCode::Char('o') => open_media(app),
         // p：播放语音
@@ -1124,6 +1167,9 @@ async fn execute_command(
                 do_search(app, conn).await;
             }
         }
+        "login" => {
+            do_login(app, if arg.is_empty() { "default" } else { arg }, conn).await;
+        }
         "logout" => {
             if let (Some(c), Some(aid)) = (conn, app.account_id.as_deref()) {
                 let _ = c
@@ -1138,8 +1184,13 @@ async fn execute_command(
             }
         }
         "export" | "e" => {
-            let fmt = if arg.is_empty() { "json" } else { arg };
-            do_export(app, fmt, conn).await;
+            // /export [format] [date_from] [date_to]
+            // e.g. /export json 2026-01-01 2026-03-01
+            let parts: Vec<&str> = arg.split_whitespace().collect();
+            let fmt = parts.first().copied().unwrap_or("json");
+            let date_from = parts.get(1).copied().unwrap_or("");
+            let date_to = parts.get(2).copied().unwrap_or("");
+            do_export(app, fmt, date_from, date_to, conn).await;
         }
         "help" | "h" => {
             app.show_help = true;
@@ -1163,6 +1214,22 @@ async fn execute_command(
             } else {
                 do_send_file(app, arg, "file", conn).await;
             }
+        }
+        // /sendvideo <path>
+        "sendvideo" | "sendvid" => {
+            if arg.is_empty() {
+                app.status_message = "用法: /sendvideo <视频路径>".to_string();
+            } else {
+                do_send_file(app, arg, "video", conn).await;
+            }
+        }
+        // /invite <friend_id> - invite friend to current group
+        "invite" => {
+            do_invite(app, arg, conn).await;
+        }
+        // /file [message] - send to File Helper
+        "file" | "fh" => {
+            do_send_to_file_helper(app, arg, conn).await;
         }
         // /notify on|off
         "notify" => {
@@ -1263,8 +1330,8 @@ async fn execute_command(
             app.contact_filter.clear();
             load_contacts_filtered(app, conn).await;
         }
-        // /search <词>：全局搜索
-        "search" | "s" | "find" => {
+        // /search <词>：全局搜索 (find 别名)
+        "find" => {
             app.open_search(false);
             if !arg.is_empty() {
                 for c in arg.chars() {
@@ -1310,8 +1377,17 @@ async fn do_send_file(
         return;
     };
 
-    let method = if kind == "image" { "message.send_image" } else { "message.send_file" };
-    app.status_message = format!("正在发送{}...", if kind == "image" { "图片" } else { "文件" });
+    let method = match kind {
+        "image" => "message.send_image",
+        "video" => "message.send_video",
+        _ => "message.send_file",
+    };
+    let kind_label = match kind {
+        "image" => "图片",
+        "video" => "视频",
+        _ => "文件",
+    };
+    app.status_message = format!("正在发送{}...", kind_label);
 
     match c
         .send_request(
@@ -1357,7 +1433,7 @@ async fn do_send_file(
     }
 }
 
-async fn do_export(app: &mut App, format: &str, conn: Option<&DaemonConnection>) {
+async fn do_export(app: &mut App, format: &str, date_from: &str, date_to: &str, conn: Option<&DaemonConnection>) {
     let (Some(c), Some(aid), Some(cid)) = (
         conn,
         app.account_id.as_deref(),
@@ -1372,17 +1448,27 @@ async fn do_export(app: &mut App, format: &str, conn: Option<&DaemonConnection>)
         _ => "json",
     };
 
-    app.status_message = format!("正在导出 {}...", fmt.to_uppercase());
+    let range_hint = if !date_from.is_empty() || !date_to.is_empty() {
+        format!(" ({} ~ {})", if date_from.is_empty() { "..." } else { date_from }, if date_to.is_empty() { "..." } else { date_to })
+    } else {
+        String::new()
+    };
+    app.status_message = format!("正在导出 {}{}...", fmt.to_uppercase(), range_hint);
+
+    let mut req_body = json!({
+        "account_id": aid,
+        "conversation_id": cid,
+        "format": fmt,
+    });
+    if !date_from.is_empty() {
+        req_body["date_from"] = json!(date_from);
+    }
+    if !date_to.is_empty() {
+        req_body["date_to"] = json!(date_to);
+    }
 
     match c
-        .send_request(
-            "message.export",
-            json!({
-                "account_id": aid,
-                "conversation_id": cid,
-                "format": fmt,
-            }),
-        )
+        .send_request("message.export", req_body)
         .await
     {
         Ok(result) => {
@@ -2529,11 +2615,18 @@ fn handle_daemon_event(app: &mut App, method: &str, params: serde_json::Value) {
         "event.login_qrcode" => {
             if let Some(url) = params.get("qrcode_url").and_then(|v| v.as_str()) {
                 app.qrcode_text = generate_qrcode_text(url);
-                app.status_message = format!("请扫描二维码登录: {}", url);
+                app.qrcode_status = "waiting".to_string();
+                app.status_message = "请用微信扫描二维码登录（Esc 关闭）".to_string();
             }
         }
-        "event.account_login_success" | "event.qrcode_scanned" => {
+        "event.login_scanned" => {
+            app.qrcode_status = "scanned".to_string();
+            app.status_message = "已扫码，请在手机上点击「登录」".to_string();
+        }
+        "event.login_confirmed" => {
+            app.qrcode_status = "confirmed".to_string();
             app.qrcode_text = None;
+            app.status_message = "登录确认中...".to_string();
         }
         "_disconnected" => {
             app.connected = false;
@@ -2779,6 +2872,128 @@ async fn load_contacts_filtered(app: &mut App, conn: Option<&DaemonConnection>) 
         }
         Err(e) => {
             app.status_message = format!("加载联系人失败: {}", e);
+        }
+    }
+}
+
+// ─── 登录 ───────────────────────────────────────────────────────────────────────
+
+async fn do_login(app: &mut App, name: &str, conn: Option<&DaemonConnection>) {
+    let Some(c) = conn else {
+        app.status_message = "未连接到 daemon".to_string();
+        return;
+    };
+    app.status_message = "正在发起登录...".to_string();
+    match c
+        .send_request("account.login", json!({"name": name}))
+        .await
+    {
+        Ok(result) => {
+            app.account_id = result
+                .get("account_id")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            if let Some(url) = result.get("qrcode_url").and_then(|v| v.as_str()) {
+                if !url.is_empty() {
+                    app.qrcode_text = generate_qrcode_text(url);
+                    app.qrcode_status = "waiting".to_string();
+                    app.status_message = "请用微信扫描二维码登录（Esc 关闭）".to_string();
+                } else {
+                    app.status_message = "正在登录（免扫码）...".to_string();
+                }
+            } else {
+                app.status_message = "正在登录...".to_string();
+            }
+        }
+        Err(e) => {
+            app.status_message = format!("登录失败: {}", e);
+        }
+    }
+}
+
+// ─── 邀请入群 ───────────────────────────────────────────────────────────────────
+
+async fn do_invite(app: &mut App, arg: &str, conn: Option<&DaemonConnection>) {
+    if arg.is_empty() {
+        app.status_message = "用法: /invite <好友ID>".to_string();
+        return;
+    }
+    let (Some(c), Some(aid), Some(cid)) = (
+        conn,
+        app.account_id.as_deref(),
+        app.current_conversation_id.as_deref(),
+    ) else {
+        app.status_message = "请先打开一个群会话".to_string();
+        return;
+    };
+    let friend_ids: Vec<&str> = arg.split_whitespace().collect();
+    match c
+        .send_request(
+            "group.invite",
+            json!({
+                "account_id": aid,
+                "group_id": cid,
+                "friend_ids": friend_ids,
+            }),
+        )
+        .await
+    {
+        Ok(_) => {
+            app.status_message = format!("已邀请 {} 人入群", friend_ids.len());
+        }
+        Err(e) => {
+            app.status_message = format!("邀请失败: {}", e);
+        }
+    }
+}
+
+// ─── 文件传输助手 ───────────────────────────────────────────────────────────────
+
+async fn do_send_to_file_helper(app: &mut App, arg: &str, conn: Option<&DaemonConnection>) {
+    let (Some(c), Some(aid)) = (conn, app.account_id.as_deref()) else {
+        app.status_message = "未连接".to_string();
+        return;
+    };
+    if arg.is_empty() {
+        // 切换到文件传输助手会话
+        let fh_id = "filehelper";
+        if !app.conversations.iter().any(|cv| cv.id == fh_id) {
+            app.conversations.insert(0, Conversation {
+                id: fh_id.to_string(),
+                display_name: "文件传输助手".to_string(),
+                conv_type: "private".to_string(),
+                last_message: String::new(),
+                last_message_at: String::new(),
+                unread_count: 0,
+                draft: String::new(),
+                is_pinned: true,
+                is_muted: false,
+            });
+        }
+        if let Some(pos) = app.conversations.iter().position(|cv| cv.id == fh_id) {
+            app.selected_conversation = pos;
+            save_current_draft(app, conn).await;
+            app.open_conversation();
+            load_messages(app, conn).await;
+        }
+        return;
+    }
+    match c
+        .send_request(
+            "message.send_text",
+            json!({
+                "account_id": aid,
+                "conversation_id": "filehelper",
+                "content": arg,
+            }),
+        )
+        .await
+    {
+        Ok(_) => {
+            app.status_message = format!("已发送到文件传输助手: {}", &arg[..arg.len().min(30)]);
+        }
+        Err(e) => {
+            app.status_message = format!("发送失败: {}", e);
         }
     }
 }

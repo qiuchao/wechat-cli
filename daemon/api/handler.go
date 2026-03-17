@@ -95,6 +95,10 @@ func (h *Handler) HandleRequest(client *Client, req *Request) *Response {
 		return h.handleLoginConfig(req)
 	case "account.switch":
 		return h.handleAccountSwitch(req)
+	case "message.send_video":
+		return h.handleSendMedia(req, "video")
+	case "group.invite":
+		return h.handleGroupInvite(req)
 	default:
 		return NewErrorResponse(req.ID, -32601, fmt.Sprintf("Method not found: %s", req.Method))
 	}
@@ -337,9 +341,25 @@ func (h *Handler) handleSendText(req *Request, client *Client) *Response {
 		replyToID = &params.ReplyToID
 	}
 
+	// In real mode, send via WeChat protocol
+	if !h.cfg.Testing.Enabled {
+		if err := h.accountMgr.SendText(params.AccountID, params.ConversationID, params.Content); err != nil {
+			return NewErrorResponse(req.ID, -32000, "Send text via WeChat failed: "+err.Error())
+		}
+	}
+
+	senderID := "mock_self"
+	senderName := "我"
+	if !h.cfg.Testing.Enabled {
+		if acc, ok := h.accountMgr.GetAccount(params.AccountID); ok {
+			senderID = acc.WxID
+			senderName = acc.Nickname
+		}
+	}
+
 	result, err := accDB.Exec(
-		`INSERT INTO messages (conversation_id, sender_id, sender_name, msg_type, content, reply_to_id, is_from_self, send_status, created_at) VALUES (?, 'mock_self', '我', 'text', ?, ?, 1, 'sent', ?)`,
-		params.ConversationID, params.Content, replyToID, now,
+		`INSERT INTO messages (conversation_id, sender_id, sender_name, msg_type, content, reply_to_id, is_from_self, send_status, created_at) VALUES (?, ?, ?, 'text', ?, ?, 1, 'sent', ?)`,
+		params.ConversationID, senderID, senderName, params.Content, replyToID, now,
 	)
 	if err != nil {
 		return NewErrorResponse(req.ID, -32000, "Insert message failed: "+err.Error())
@@ -469,6 +489,9 @@ func (h *Handler) handleMessageSearch(req *Request) *Response {
 		ConversationID string `json:"conversation_id"`
 		Query          string `json:"query"`
 		SenderID       string `json:"sender_id"`
+		MsgType        string `json:"msg_type"`
+		DateFrom       string `json:"date_from"`
+		DateTo         string `json:"date_to"`
 		Limit          int    `json:"limit"`
 	}
 	if err := json.Unmarshal(req.Params, &params); err != nil {
@@ -533,6 +556,18 @@ func (h *Handler) handleMessageSearch(req *Request) *Response {
 	if params.SenderID != "" {
 		sqlStr += " AND m.sender_id = ?"
 		args = append(args, params.SenderID)
+	}
+	if params.MsgType != "" {
+		sqlStr += " AND m.msg_type = ?"
+		args = append(args, params.MsgType)
+	}
+	if params.DateFrom != "" {
+		sqlStr += " AND m.created_at >= ?"
+		args = append(args, params.DateFrom)
+	}
+	if params.DateTo != "" {
+		sqlStr += " AND m.created_at <= ?"
+		args = append(args, params.DateTo)
 	}
 	sqlStr += " ORDER BY m.id DESC LIMIT ?"
 	args = append(args, params.Limit)
@@ -693,7 +728,9 @@ func (h *Handler) handleMessageExport(req *Request) *Response {
 	var params struct {
 		AccountID      string `json:"account_id"`
 		ConversationID string `json:"conversation_id"`
-		Format         string `json:"format"` 	// "json" | "html" | "csv"
+		Format         string `json:"format"`
+		DateFrom       string `json:"date_from"`
+		DateTo         string `json:"date_to"`
 	}
 	if err := json.Unmarshal(req.Params, &params); err != nil {
 		return NewErrorResponse(req.ID, -32602, "Invalid params: "+err.Error())
@@ -720,12 +757,19 @@ func (h *Handler) handleMessageExport(req *Request) *Response {
 		convName = params.ConversationID
 	}
 
-	// 获取所有消息（不限制条数）
-	rows, err := accDB.Query(
-		`SELECT id, sender_id, sender_name, msg_type, COALESCE(content,''), is_from_self, is_revoked, COALESCE(original_content,''), created_at
-		 FROM messages WHERE conversation_id = ? ORDER BY id ASC`,
-		params.ConversationID,
-	)
+	exportQuery := `SELECT id, sender_id, sender_name, msg_type, COALESCE(content,''), is_from_self, is_revoked, COALESCE(original_content,''), created_at
+		 FROM messages WHERE conversation_id = ?`
+	exportArgs := []interface{}{params.ConversationID}
+	if params.DateFrom != "" {
+		exportQuery += " AND created_at >= ?"
+		exportArgs = append(exportArgs, params.DateFrom)
+	}
+	if params.DateTo != "" {
+		exportQuery += " AND created_at <= ?"
+		exportArgs = append(exportArgs, params.DateTo)
+	}
+	exportQuery += " ORDER BY id ASC"
+	rows, err := accDB.Query(exportQuery, exportArgs...)
 	if err != nil {
 		return NewErrorResponse(req.ID, -32000, "Query error: "+err.Error())
 	}
@@ -902,7 +946,6 @@ func (h *Handler) handleContactSetRemark(req *Request) *Response {
 	return NewResponse(req.ID, map[string]interface{}{"ok": true})
 }
 
-// handleSendMedia 处理图片/文件发送（测试模式：路径存入 content 字段）
 func (h *Handler) handleSendMedia(req *Request, mediaType string) *Response {
 	var params struct {
 		AccountID      string `json:"account_id"`
@@ -916,15 +959,40 @@ func (h *Handler) handleSendMedia(req *Request, mediaType string) *Response {
 		return NewErrorResponse(req.ID, -32602, "account_id, conversation_id, and path are required")
 	}
 
+	// In real mode, send via WeChat protocol
+	if !h.cfg.Testing.Enabled {
+		var sendErr error
+		switch mediaType {
+		case "image":
+			sendErr = h.accountMgr.SendImage(params.AccountID, params.ConversationID, params.Path)
+		case "file":
+			sendErr = h.accountMgr.SendFile(params.AccountID, params.ConversationID, params.Path)
+		case "video":
+			sendErr = h.accountMgr.SendVideo(params.AccountID, params.ConversationID, params.Path)
+		}
+		if sendErr != nil {
+			return NewErrorResponse(req.ID, -32000, "Send media via WeChat failed: "+sendErr.Error())
+		}
+	}
+
 	accDB, err := h.db.AccountDB(params.AccountID)
 	if err != nil {
 		return NewErrorResponse(req.ID, -32000, "Database error: "+err.Error())
 	}
 
+	senderID := "mock_self"
+	senderName := "我"
+	if !h.cfg.Testing.Enabled {
+		if acc, ok := h.accountMgr.GetAccount(params.AccountID); ok {
+			senderID = acc.WxID
+			senderName = acc.Nickname
+		}
+	}
+
 	now := time.Now().Format(time.RFC3339)
 	result, err := accDB.Exec(
-		`INSERT INTO messages (conversation_id, sender_id, sender_name, msg_type, content, is_from_self, send_status, created_at) VALUES (?, 'mock_self', '我', ?, ?, 1, 'sent', ?)`,
-		params.ConversationID, mediaType, params.Path, now,
+		`INSERT INTO messages (conversation_id, sender_id, sender_name, msg_type, content, is_from_self, send_status, created_at) VALUES (?, ?, ?, ?, ?, 1, 'sent', ?)`,
+		params.ConversationID, senderID, senderName, mediaType, params.Path, now,
 	)
 	if err != nil {
 		return NewErrorResponse(req.ID, -32000, "Insert message failed: "+err.Error())
@@ -1141,9 +1209,15 @@ func (h *Handler) handleFriendRequestAgree(req *Request) *Response {
 		return NewErrorResponse(req.ID, -32000, "Request not found")
 	}
 
+	// In real mode, call openwechat msg.Agree()
+	if !h.cfg.Testing.Enabled {
+		if err := h.accountMgr.AgreeFriendRequest(params.AccountID, fromID); err != nil {
+			logger.Warn("openwechat Agree() failed (may still work)", "err", err)
+		}
+	}
+
 	_, _ = accDB.Exec(`UPDATE friend_requests SET status = 'agreed' WHERE id = ?`, params.RequestID)
 
-	// 自动将对方加入联系人
 	now := time.Now().Format(time.RFC3339)
 	_, _ = accDB.Exec(
 		`INSERT OR IGNORE INTO contacts (id, username, nickname, type, updated_at) VALUES (?, ?, ?, 'friend', ?)`,
@@ -1485,6 +1559,9 @@ func (h *Handler) handleLoginConfig(req *Request) *Response {
 		"hot_storage_file":   h.cfg.Login.HotStorageFile,
 		"push_login_enabled": h.cfg.Login.PushLoginEnabled,
 		"desktop_mode":       h.cfg.Login.DesktopMode,
+		"test_mode":          h.cfg.Testing.Enabled,
+		"media_download_dir": h.cfg.Media.DownloadDir,
+		"media_auto_download": h.cfg.Media.AutoDownload,
 	})
 }
 
@@ -1504,4 +1581,22 @@ func (h *Handler) handleAccountSwitch(req *Request) *Response {
 		"nickname":   acc.Nickname,
 		"status":     acc.Status,
 	})
+}
+
+func (h *Handler) handleGroupInvite(req *Request) *Response {
+	var params struct {
+		AccountID string   `json:"account_id"`
+		GroupID   string   `json:"group_id"`
+		FriendIDs []string `json:"friend_ids"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return NewErrorResponse(req.ID, -32602, "Invalid params: "+err.Error())
+	}
+	if params.AccountID == "" || params.GroupID == "" || len(params.FriendIDs) == 0 {
+		return NewErrorResponse(req.ID, -32602, "account_id, group_id, and friend_ids are required")
+	}
+	if err := h.accountMgr.InviteToGroup(params.AccountID, params.GroupID, params.FriendIDs); err != nil {
+		return NewErrorResponse(req.ID, -32000, "Invite failed: "+err.Error())
+	}
+	return NewResponse(req.ID, map[string]interface{}{"ok": true})
 }

@@ -354,6 +354,8 @@ pub struct App {
     pub dnd_end: String,
     /// 二维码文本（Unicode 字符画），显示于登录面板
     pub qrcode_text: Option<String>,
+    /// 二维码状态："waiting" 等待扫码 / "scanned" 已扫码待确认 / "confirmed" 已确认登录中
+    pub qrcode_status: String,
     /// 当前活跃账号索引（多账号）
     pub active_account_index: usize,
     /// 所有已登录的账号列表 (id, nickname, status)
@@ -435,6 +437,7 @@ impl App {
             dnd_start: "23:00".to_string(),
             dnd_end: "07:00".to_string(),
             qrcode_text: None,
+            qrcode_status: "waiting".to_string(),
             active_account_index: 0,
             account_list: Vec::new(),
             status_message: "启动中...".to_string(),
@@ -941,6 +944,10 @@ impl App {
             ("export",    "[json|html|csv]",              "导出聊天记录"),
             ("sendimg",   "<图片路径>",                    "发送图片"),
             ("sendfile",  "<文件路径>",                    "发送文件"),
+            ("login",     "[账号名]",                     "登录微信（弹出二维码）"),
+            ("sendvideo", "<视频路径>",                    "发送视频"),
+            ("invite",    "<好友ID>",                     "邀请好友进当前群"),
+            ("file",      "[消息]",                       "发送到文件传输助手"),
             ("clear",     "",                             "清空输入"),
             ("help",      "",                             "显示帮助"),
             ("logout",    "",                             "登出当前账号"),

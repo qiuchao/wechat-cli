@@ -75,14 +75,26 @@ func loadConfig(path string) (*config.Config, error) {
 
 func printBanner(cfg *config.Config) {
 	fmt.Println("╔══════════════════════════════════════╗")
-	fmt.Println("║       WeChat CLI Daemon v0.1.0       ║")
+	fmt.Println("║       WeChat CLI Daemon v0.2.0       ║")
 	fmt.Println("╚══════════════════════════════════════╝")
 	fmt.Printf("  API server: %s:%d\n", cfg.API.Host, cfg.API.Port)
 	fmt.Printf("  Data dir:   %s\n", cfg.Daemon.DataDir)
 	if cfg.Testing.Enabled {
-		fmt.Println("  Mode:       TEST MODE")
+		fmt.Println("  Mode:       TEST MODE (MockBot)")
 	} else {
-		fmt.Println("  Mode:       Production")
+		fmt.Println("  Mode:       Production (openwechat)")
+		if cfg.Login.DesktopMode {
+			fmt.Println("  Desktop:    enabled")
+		}
+		if cfg.Login.HotLoginEnabled {
+			fmt.Println("  HotLogin:   enabled")
+		}
+		if cfg.Login.PushLoginEnabled {
+			fmt.Println("  PushLogin:  enabled")
+		}
+		if cfg.Media.AutoDownload {
+			fmt.Printf("  Media:      auto-download (concurrency=%d)\n", cfg.Media.Concurrency)
+		}
 	}
 	fmt.Println()
 	logger.Info("Daemon started, press Ctrl+C to stop")
