@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 #[derive(Debug, Deserialize)]
@@ -10,15 +11,61 @@ pub struct TuiConfig {
     pub daemon_port: u16,
     #[serde(default = "default_theme")]
     pub theme: String,
-    /// 输入框最大显示行数，超出后滚动（默认 20）
     #[serde(default = "default_input_max_lines")]
     pub input_max_lines: usize,
+    #[serde(default)]
+    pub vim_mode: bool,
+    #[serde(default)]
+    pub custom_theme: Option<CustomThemeConfig>,
+    #[serde(default)]
+    pub keybindings: HashMap<String, String>,
 }
 
 fn default_daemon_host() -> String { "127.0.0.1".to_string() }
 fn default_daemon_port() -> u16 { 8081 }
 fn default_theme() -> String { "dark".to_string() }
 fn default_input_max_lines() -> usize { 20 }
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CustomThemeConfig {
+    pub bg: Option<String>,
+    pub fg: Option<String>,
+    pub border: Option<String>,
+    pub title: Option<String>,
+    pub selected_bg: Option<String>,
+    pub unread_badge: Option<String>,
+    pub input_bg: Option<String>,
+    pub input_fg: Option<String>,
+    pub status_online: Option<String>,
+    pub status_offline: Option<String>,
+    pub dim: Option<String>,
+    pub timestamp: Option<String>,
+    pub pinned_bg: Option<String>,
+}
+
+pub fn parse_color(s: &str) -> Option<ratatui::style::Color> {
+    use ratatui::style::Color;
+    let s = s.trim();
+    if s.starts_with('#') && s.len() == 7 {
+        let r = u8::from_str_radix(&s[1..3], 16).ok()?;
+        let g = u8::from_str_radix(&s[3..5], 16).ok()?;
+        let b = u8::from_str_radix(&s[5..7], 16).ok()?;
+        return Some(Color::Rgb(r, g, b));
+    }
+    match s.to_lowercase().as_str() {
+        "black" => Some(Color::Black),
+        "red" => Some(Color::Red),
+        "green" => Some(Color::Green),
+        "yellow" => Some(Color::Yellow),
+        "blue" => Some(Color::Blue),
+        "magenta" => Some(Color::Magenta),
+        "cyan" => Some(Color::Cyan),
+        "white" => Some(Color::White),
+        "gray" | "grey" => Some(Color::Gray),
+        "darkgray" | "darkgrey" => Some(Color::DarkGray),
+        _ => None,
+    }
+}
 
 impl Default for TuiConfig {
     fn default() -> Self {
@@ -27,29 +74,25 @@ impl Default for TuiConfig {
             daemon_port: default_daemon_port(),
             theme: default_theme(),
             input_max_lines: default_input_max_lines(),
+            vim_mode: false,
+            custom_theme: None,
+            keybindings: HashMap::new(),
         }
     }
 }
 
 impl TuiConfig {
-    /// 从 TOML 配置文件加载，找不到文件时用默认值。
-    /// 搜索顺序：
-    ///   1. 命令行指定的路径
-    ///   2. 可执行文件同目录下的 tui.toml
-    ///   3. ~/.wechat-cli/tui.toml
     pub fn load(config_path: Option<&str>) -> Self {
         let candidates: Vec<PathBuf> = {
             let mut v = vec![];
             if let Some(p) = config_path {
                 v.push(PathBuf::from(p));
             }
-            // 可执行文件同目录
             if let Ok(exe) = std::env::current_exe() {
                 if let Some(dir) = exe.parent() {
                     v.push(dir.join("tui.toml"));
                 }
             }
-            // ~/.wechat-cli/tui.toml
             let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
             v.push(PathBuf::from(home).join(".wechat-cli").join("tui.toml"));
             v
@@ -66,7 +109,62 @@ impl TuiConfig {
     }
 }
 
-/// 运行时持久化状态（主题等），存放在 ~/.wechat-cli/tui_state.toml
+/// Key action resolver: maps action names to configured keys or defaults.
+/// Keybindings in config: `action_name = "key_combo"` e.g. `reply = "ctrl+r"`
+pub fn resolve_key(bindings: &HashMap<String, String>, action: &str, default: &str) -> String {
+    bindings.get(action).cloned().unwrap_or_else(|| default.to_string())
+}
+
+/// Check if given key event matches a key spec like "ctrl+r", "f", "enter", etc.
+pub fn key_matches(spec: &str, code: crossterm::event::KeyCode, modifiers: crossterm::event::KeyModifiers) -> bool {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    let parts: Vec<&str> = spec.split('+').collect();
+    let (expected_mods, key_part) = if parts.len() > 1 {
+        let mut mods = KeyModifiers::empty();
+        for p in &parts[..parts.len() - 1] {
+            match p.to_lowercase().as_str() {
+                "ctrl" => mods |= KeyModifiers::CONTROL,
+                "alt" => mods |= KeyModifiers::ALT,
+                "shift" => mods |= KeyModifiers::SHIFT,
+                _ => {}
+            }
+        }
+        (mods, parts[parts.len() - 1])
+    } else {
+        (KeyModifiers::empty(), parts[0])
+    };
+
+    if modifiers != expected_mods {
+        return false;
+    }
+
+    match key_part.to_lowercase().as_str() {
+        "enter" => code == KeyCode::Enter,
+        "esc" => code == KeyCode::Esc,
+        "tab" => code == KeyCode::Tab,
+        "backspace" | "bs" => code == KeyCode::Backspace,
+        "delete" | "del" => code == KeyCode::Delete,
+        "up" => code == KeyCode::Up,
+        "down" => code == KeyCode::Down,
+        "left" => code == KeyCode::Left,
+        "right" => code == KeyCode::Right,
+        "pageup" => code == KeyCode::PageUp,
+        "pagedown" => code == KeyCode::PageDown,
+        "home" => code == KeyCode::Home,
+        "end" => code == KeyCode::End,
+        "space" => code == KeyCode::Char(' '),
+        s if s.len() == 1 => code == KeyCode::Char(s.chars().next().unwrap()),
+        s if s.starts_with('f') => {
+            if let Ok(n) = s[1..].parse::<u8>() {
+                code == KeyCode::F(n)
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Default)]
 pub struct TuiState {
     #[serde(default)]

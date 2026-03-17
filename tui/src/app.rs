@@ -360,6 +360,12 @@ pub struct App {
     pub active_account_index: usize,
     /// 所有已登录的账号列表 (id, nickname, status)
     pub account_list: Vec<(String, String, String)>,
+    /// 是否启用 Vim 模式
+    pub vim_mode: bool,
+    /// 自定义快捷键映射
+    pub keybindings: std::collections::HashMap<String, String>,
+    /// 是否显示账号切换面板
+    pub show_account_panel: bool,
 }
 
 impl App {
@@ -440,6 +446,9 @@ impl App {
             qrcode_status: "waiting".to_string(),
             active_account_index: 0,
             account_list: Vec::new(),
+            vim_mode: false,
+            keybindings: std::collections::HashMap::new(),
+            show_account_panel: false,
             status_message: "启动中...".to_string(),
             connected: false,
             need_load_conversations: false,
@@ -948,6 +957,10 @@ impl App {
             ("sendvideo", "<视频路径>",                    "发送视频"),
             ("invite",    "<好友ID>",                     "邀请好友进当前群"),
             ("file",      "[消息]",                       "发送到文件传输助手"),
+            ("batch",     "<内容>",                       "批量群发当前文本到多个会话"),
+            ("notify",    "on|off|default",               "设置当前会话通知模式"),
+            ("accounts",  "",                             "显示账号切换面板"),
+            ("vim",       "on|off",                       "切换 Vim 模式"),
             ("clear",     "",                             "清空输入"),
             ("help",      "",                             "显示帮助"),
             ("logout",    "",                             "登出当前账号"),

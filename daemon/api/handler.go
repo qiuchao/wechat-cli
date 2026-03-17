@@ -99,6 +99,12 @@ func (h *Handler) HandleRequest(client *Client, req *Request) *Response {
 		return h.handleSendMedia(req, "video")
 	case "group.invite":
 		return h.handleGroupInvite(req)
+	case "notification.get":
+		return h.handleNotificationGet(req)
+	case "notification.set":
+		return h.handleNotificationSet(req)
+	case "message.batch_send":
+		return h.handleBatchSend(req)
 	default:
 		return NewErrorResponse(req.ID, -32601, fmt.Sprintf("Method not found: %s", req.Method))
 	}
@@ -1257,7 +1263,7 @@ func (h *Handler) handleAutoReplyList(req *Request) *Response {
 		return NewErrorResponse(req.ID, -32000, "Database error: "+err.Error())
 	}
 
-	rows, err := accDB.Query(`SELECT id, pattern, reply, match_type, enabled FROM auto_replies ORDER BY id`)
+	rows, err := accDB.Query(`SELECT id, pattern, reply, match_type, enabled, COALESCE(reply_type, 'text') FROM auto_replies ORDER BY id`)
 	if err != nil {
 		return NewErrorResponse(req.ID, -32000, "Query error: "+err.Error())
 	}
@@ -1268,13 +1274,14 @@ func (h *Handler) handleAutoReplyList(req *Request) *Response {
 		Pattern   string `json:"pattern"`
 		Reply     string `json:"reply"`
 		MatchType string `json:"match_type"`
+		ReplyType string `json:"reply_type"`
 		Enabled   bool   `json:"enabled"`
 	}
 	var list []rule
 	for rows.Next() {
 		var r rule
 		var enabled int
-		if err := rows.Scan(&r.ID, &r.Pattern, &r.Reply, &r.MatchType, &enabled); err != nil {
+		if err := rows.Scan(&r.ID, &r.Pattern, &r.Reply, &r.MatchType, &enabled, &r.ReplyType); err != nil {
 			continue
 		}
 		r.Enabled = enabled == 1
@@ -1292,6 +1299,7 @@ func (h *Handler) handleAutoReplyAdd(req *Request) *Response {
 		Pattern   string `json:"pattern"`
 		Reply     string `json:"reply"`
 		MatchType string `json:"match_type"`
+		ReplyType string `json:"reply_type"` // text, image, file
 	}
 	if err := json.Unmarshal(req.Params, &params); err != nil {
 		return NewErrorResponse(req.ID, -32602, "Invalid params: "+err.Error())
@@ -1302,13 +1310,16 @@ func (h *Handler) handleAutoReplyAdd(req *Request) *Response {
 	if params.MatchType == "" {
 		params.MatchType = "keyword"
 	}
+	if params.ReplyType == "" {
+		params.ReplyType = "text"
+	}
 	accDB, err := h.db.AccountDB(params.AccountID)
 	if err != nil {
 		return NewErrorResponse(req.ID, -32000, "Database error: "+err.Error())
 	}
 	result, err := accDB.Exec(
-		`INSERT INTO auto_replies (pattern, reply, match_type) VALUES (?, ?, ?)`,
-		params.Pattern, params.Reply, params.MatchType,
+		`INSERT INTO auto_replies (pattern, reply, match_type, reply_type) VALUES (?, ?, ?, ?)`,
+		params.Pattern, params.Reply, params.MatchType, params.ReplyType,
 	)
 	if err != nil {
 		return NewErrorResponse(req.ID, -32000, "Insert failed: "+err.Error())
@@ -1580,6 +1591,140 @@ func (h *Handler) handleAccountSwitch(req *Request) *Response {
 		"account_id": acc.ID,
 		"nickname":   acc.Nickname,
 		"status":     acc.Status,
+	})
+}
+
+func (h *Handler) handleNotificationGet(req *Request) *Response {
+	var params struct {
+		AccountID      string `json:"account_id"`
+		ConversationID string `json:"conversation_id"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return NewErrorResponse(req.ID, -32602, "Invalid params: "+err.Error())
+	}
+	accDB, err := h.db.AccountDB(params.AccountID)
+	if err != nil {
+		return NewErrorResponse(req.ID, -32000, "Database error: "+err.Error())
+	}
+	var notifyMode string
+	var soundEnabled, previewEnabled int
+	err = accDB.QueryRow(
+		`SELECT COALESCE(notify_mode,'default'), COALESCE(sound_enabled,1), COALESCE(preview_enabled,1) FROM notification_settings WHERE conversation_id = ?`,
+		params.ConversationID,
+	).Scan(&notifyMode, &soundEnabled, &previewEnabled)
+	if err != nil {
+		notifyMode = "default"
+		soundEnabled = 1
+		previewEnabled = 1
+	}
+	return NewResponse(req.ID, map[string]interface{}{
+		"notify_mode":     notifyMode,
+		"sound_enabled":   soundEnabled == 1,
+		"preview_enabled": previewEnabled == 1,
+	})
+}
+
+func (h *Handler) handleNotificationSet(req *Request) *Response {
+	var params struct {
+		AccountID      string `json:"account_id"`
+		ConversationID string `json:"conversation_id"`
+		NotifyMode     string `json:"notify_mode"`
+		SoundEnabled   *bool  `json:"sound_enabled"`
+		PreviewEnabled *bool  `json:"preview_enabled"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return NewErrorResponse(req.ID, -32602, "Invalid params: "+err.Error())
+	}
+	if params.AccountID == "" || params.ConversationID == "" {
+		return NewErrorResponse(req.ID, -32602, "account_id and conversation_id are required")
+	}
+	accDB, err := h.db.AccountDB(params.AccountID)
+	if err != nil {
+		return NewErrorResponse(req.ID, -32000, "Database error: "+err.Error())
+	}
+	mode := "default"
+	if params.NotifyMode != "" {
+		mode = params.NotifyMode
+	}
+	sound := 1
+	if params.SoundEnabled != nil && !*params.SoundEnabled {
+		sound = 0
+	}
+	preview := 1
+	if params.PreviewEnabled != nil && !*params.PreviewEnabled {
+		preview = 0
+	}
+	_, _ = accDB.Exec(
+		`INSERT OR REPLACE INTO notification_settings (conversation_id, notify_mode, sound_enabled, preview_enabled) VALUES (?, ?, ?, ?)`,
+		params.ConversationID, mode, sound, preview,
+	)
+	return NewResponse(req.ID, map[string]interface{}{"ok": true})
+}
+
+func (h *Handler) handleBatchSend(req *Request) *Response {
+	var params struct {
+		AccountID      string   `json:"account_id"`
+		ConversationIDs []string `json:"conversation_ids"`
+		Content        string   `json:"content"`
+		MsgType        string   `json:"msg_type"` // text, image, file
+		Path           string   `json:"path"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return NewErrorResponse(req.ID, -32602, "Invalid params: "+err.Error())
+	}
+	if params.AccountID == "" || len(params.ConversationIDs) == 0 {
+		return NewErrorResponse(req.ID, -32602, "account_id and conversation_ids are required")
+	}
+	if params.MsgType == "" {
+		params.MsgType = "text"
+	}
+
+	var successCount, failCount int
+	for _, cid := range params.ConversationIDs {
+		var sendErr error
+		switch params.MsgType {
+		case "image":
+			sendErr = h.accountMgr.SendImage(params.AccountID, cid, params.Path)
+		case "file":
+			sendErr = h.accountMgr.SendFile(params.AccountID, cid, params.Path)
+		default:
+			sendErr = h.accountMgr.SendText(params.AccountID, cid, params.Content)
+		}
+		if sendErr != nil {
+			failCount++
+			logger.Warn("Batch send failed", "conversation", cid, "err", sendErr)
+		} else {
+			successCount++
+			accDB, dbErr := h.db.AccountDB(params.AccountID)
+			if dbErr == nil {
+				now := time.Now().Format(time.RFC3339)
+				senderID := "self"
+				senderName := "我"
+				if acc, ok := h.accountMgr.GetAccount(params.AccountID); ok {
+					senderID = acc.WxID
+					senderName = acc.Nickname
+				}
+				content := params.Content
+				msgType := params.MsgType
+				if msgType == "image" {
+					content = "[图片]"
+				} else if msgType == "file" {
+					content = "[文件]"
+				}
+				_, _ = accDB.Exec(
+					`INSERT INTO messages (conversation_id, sender_id, sender_name, msg_type, content, is_from_self, send_status, created_at) VALUES (?, ?, ?, ?, ?, 1, 'sent', ?)`,
+					cid, senderID, senderName, msgType, content, now,
+				)
+				_, _ = accDB.Exec(
+					`UPDATE conversations SET last_message = ?, last_message_at = ?, updated_at = ? WHERE id = ?`,
+					content, now, now, cid,
+				)
+			}
+		}
+	}
+	return NewResponse(req.ID, map[string]interface{}{
+		"success_count": successCount,
+		"fail_count":    failCount,
 	})
 }
 

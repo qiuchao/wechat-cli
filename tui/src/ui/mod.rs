@@ -67,6 +67,11 @@ pub fn render(frame: &mut Frame, app: &App, theme: &Theme) {
         render_help(frame, area, theme);
     }
 
+    // 账号切换面板
+    if app.show_account_panel {
+        render_account_panel(frame, area, app, theme);
+    }
+
     // 二维码登录弹窗
     if app.qrcode_text.is_some() {
         render_qrcode_overlay(frame, area, app, theme);
@@ -145,10 +150,23 @@ fn render_title_bar(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         req_badge,
         Span::styled(format!("{} ", status_icon), Style::default().fg(status_color)),
         Span::styled(account_label.to_string(), Style::default().fg(theme.fg)),
+        if app.account_list.len() > 1 {
+            Span::styled(
+                format!("  [{}/{}]", app.active_account_index + 1, app.account_list.len()),
+                Style::default().fg(theme.dim),
+            )
+        } else {
+            Span::styled("", Style::default())
+        },
         Span::styled(
             "  F2 好友  F3 请求",
             Style::default().fg(theme.dim),
         ),
+        if app.vim_mode {
+            Span::styled("  VIM", Style::default().fg(Color::Rgb(166, 227, 161)).add_modifier(Modifier::BOLD))
+        } else {
+            Span::styled("", Style::default())
+        },
         if app.dnd_enabled {
             Span::styled(
                 format!("  🌙 DND {}-{}", app.dnd_start, app.dnd_end),
@@ -850,4 +868,45 @@ fn truncate_str(s: &str, max_width: usize) -> String {
         result.push(c);
     }
     result
+}
+
+fn render_account_panel(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    let popup = centered_rect(50, 60, area);
+    frame.render_widget(Clear, popup);
+
+    let block = Block::default()
+        .title(" 账号管理（Esc 关闭）")
+        .borders(Borders::ALL)
+        .style(Style::default().bg(theme.bg).fg(theme.fg))
+        .border_style(Style::default().fg(theme.title));
+
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let mut items: Vec<ListItem> = Vec::new();
+    for (i, (id, nickname, status)) in app.account_list.iter().enumerate() {
+        let marker = if i == app.active_account_index { "▶ " } else { "  " };
+        let status_icon = if status == "online" { "●" } else { "○" };
+        let status_color = if status == "online" { theme.status_online } else { theme.status_offline };
+        let display_name = if nickname.is_empty() { id.as_str() } else { nickname.as_str() };
+        let line = Line::from(vec![
+            Span::styled(marker, Style::default().fg(theme.title)),
+            Span::styled(status_icon, Style::default().fg(status_color)),
+            Span::raw(" "),
+            Span::styled(display_name, Style::default().fg(theme.fg)),
+            Span::styled(format!("  ({})", id), Style::default().fg(theme.dim)),
+        ]);
+        items.push(ListItem::new(line));
+    }
+    if items.is_empty() {
+        items.push(ListItem::new(Line::from(Span::styled(
+            "  暂无账号，使用 /login 登录",
+            Style::default().fg(theme.dim),
+        ))));
+    }
+
+    let list = List::new(items).highlight_style(Style::default().bg(theme.selected_bg));
+    let mut state = ListState::default();
+    state.select(Some(app.active_account_index));
+    frame.render_stateful_widget(list, inner, &mut state);
 }

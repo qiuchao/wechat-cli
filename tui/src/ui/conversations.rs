@@ -48,9 +48,14 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
 fn make_item<'a>(conv: &Conversation, width: u16, theme: &Theme) -> ListItem<'a> {
     let w = width as usize;
 
-    // 静音图标（移除置顶图钉，改用背景色区分）
-    let prefix = if conv.is_muted { "🔕" } else { "" };
-    let prefix_w = if prefix.is_empty() { 0 } else { 2 };
+    let type_icon = match conv.conv_type.as_str() {
+        "group" => "👥",
+        "official" => "📢",
+        _ => "",
+    };
+    let mute_icon = if conv.is_muted { "🔕" } else { "" };
+    let prefix = format!("{}{}", type_icon, mute_icon);
+    let prefix_w = UnicodeWidthStr::width(prefix.as_str());
 
     let name = &conv.display_name;
     let name_w = UnicodeWidthStr::width(name.as_str());

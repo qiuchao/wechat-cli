@@ -87,15 +87,21 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(port) = port_override {
         config.daemon_port = port;
     }
-    // 读取上次保存的主题
     let tui_state = TuiState::load();
     let mut theme = if let Some(kind) = ThemeKind::from_str(&tui_state.theme) {
+        Theme::from_kind(&kind)
+    } else if let Some(kind) = ThemeKind::from_str(&config.theme) {
         Theme::from_kind(&kind)
     } else {
         Theme::dark()
     };
+    if let Some(ref custom) = config.custom_theme {
+        theme.apply_custom(custom);
+    }
     let mut app = App::new();
     app.input_max_lines = config.input_max_lines;
+    app.vim_mode = config.vim_mode;
+    app.keybindings = config.keybindings.clone();
 
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<AppEvent>();
 
@@ -281,6 +287,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 } else if app.qrcode_text.is_some() && key.code == KeyCode::Esc {
                     app.qrcode_text = None;
                     app.status_message = "二维码已关闭".to_string();
+                } else if app.show_account_panel && key.code == KeyCode::Esc {
+                    app.show_account_panel = false;
                 } else if app.show_help {
                     app.show_help = false;
                 } else {
@@ -1339,6 +1347,37 @@ async fn execute_command(
                 }
                 do_search(app, conn).await;
             }
+        }
+        // /batch <content> - batch send to pinned conversations
+        "batch" | "broadcast" => {
+            do_batch_send(app, arg, conn).await;
+        }
+        // /accounts - show account panel
+        "accounts" => {
+            app.show_account_panel = !app.show_account_panel;
+            if app.show_account_panel {
+                load_account_list(app, conn).await;
+            }
+        }
+        // /vim on|off
+        "vim" => {
+            match arg {
+                "on" | "1" | "true" => {
+                    app.vim_mode = true;
+                    app.status_message = "Vim 模式已开启".to_string();
+                }
+                "off" | "0" | "false" => {
+                    app.vim_mode = false;
+                    app.status_message = "Vim 模式已关闭".to_string();
+                }
+                _ => {
+                    app.status_message = format!("Vim 模式: {}", if app.vim_mode { "开启" } else { "关闭" });
+                }
+            }
+        }
+        // /pick - file picker (list files in cwd)
+        "pick" | "picker" => {
+            do_file_picker(app);
         }
         _ => {
             // 未知命令：把整个输入当搜索词进行全局搜索
@@ -2995,5 +3034,98 @@ async fn do_send_to_file_helper(app: &mut App, arg: &str, conn: Option<&DaemonCo
         Err(e) => {
             app.status_message = format!("发送失败: {}", e);
         }
+    }
+}
+
+// ─── 批量群发 ───────────────────────────────────────────────────────────────────
+
+async fn do_batch_send(app: &mut App, arg: &str, conn: Option<&DaemonConnection>) {
+    if arg.is_empty() {
+        app.status_message = "用法: /batch <消息内容> （将发送到所有置顶会话）".to_string();
+        return;
+    }
+    let (Some(c), Some(aid)) = (conn, app.account_id.as_deref()) else {
+        app.status_message = "未连接".to_string();
+        return;
+    };
+    let target_ids: Vec<String> = app.conversations.iter()
+        .filter(|cv| cv.is_pinned)
+        .map(|cv| cv.id.clone())
+        .collect();
+    if target_ids.is_empty() {
+        app.status_message = "没有置顶会话，请先置顶要群发的会话".to_string();
+        return;
+    }
+    app.status_message = format!("正在群发到 {} 个会话...", target_ids.len());
+    match c
+        .send_request(
+            "message.batch_send",
+            json!({
+                "account_id": aid,
+                "conversation_ids": target_ids,
+                "content": arg,
+                "msg_type": "text",
+            }),
+        )
+        .await
+    {
+        Ok(result) => {
+            let ok = result.get("success_count").and_then(|v| v.as_i64()).unwrap_or(0);
+            let fail = result.get("fail_count").and_then(|v| v.as_i64()).unwrap_or(0);
+            app.status_message = format!("群发完成: 成功 {} / 失败 {}", ok, fail);
+        }
+        Err(e) => {
+            app.status_message = format!("群发失败: {}", e);
+        }
+    }
+}
+
+// ─── 账号列表加载 ───────────────────────────────────────────────────────────────
+
+async fn load_account_list(app: &mut App, conn: Option<&DaemonConnection>) {
+    let Some(c) = conn else { return; };
+    match c.send_request("account.list", json!({})).await {
+        Ok(result) => {
+            if let Some(accounts) = result.get("accounts").and_then(|v| v.as_array()) {
+                app.account_list = accounts.iter().filter_map(|a| {
+                    let id = a.get("id")?.as_str()?.to_string();
+                    let nickname = a.get("nickname").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let status = a.get("status").and_then(|v| v.as_str()).unwrap_or("offline").to_string();
+                    Some((id, nickname, status))
+                }).collect();
+            }
+        }
+        Err(e) => {
+            app.status_message = format!("加载账号失败: {}", e);
+        }
+    }
+}
+
+// ─── 文件选择器（简易版，列出当前目录文件）─────────────────────────────────────
+
+fn do_file_picker(app: &mut App) {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let mut entries: Vec<String> = Vec::new();
+    if let Ok(dir) = std::fs::read_dir(&cwd) {
+        for entry in dir.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') { continue; }
+            let path = entry.path();
+            if path.is_file() {
+                entries.push(path.to_string_lossy().to_string());
+            }
+        }
+    }
+    entries.sort();
+    if entries.is_empty() {
+        app.status_message = "当前目录没有可选文件".to_string();
+    } else {
+        let list = entries.iter()
+            .take(20)
+            .enumerate()
+            .map(|(i, f)| format!("{}. {}", i + 1, f))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        app.status_message = format!("文件列表: {} (用 /sendimg 或 /sendfile <路径> 发送)", list);
     }
 }

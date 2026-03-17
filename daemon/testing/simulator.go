@@ -188,7 +188,7 @@ func (s *MessageSimulator) sendSpecialMessage(rng *rand.Rand) {
 // checkAndAutoReply 检查是否有匹配的自动回复规则，若有则延迟 1-3 秒后发送回复
 func (s *MessageSimulator) checkAndAutoReply(conversationID, incomingContent string) {
 	rows, err := s.db.Query(
-		`SELECT pattern, reply, match_type FROM auto_replies WHERE enabled = 1`,
+		`SELECT pattern, reply, match_type, COALESCE(reply_type, 'text') FROM auto_replies WHERE enabled = 1`,
 	)
 	if err != nil {
 		return
@@ -196,13 +196,13 @@ func (s *MessageSimulator) checkAndAutoReply(conversationID, incomingContent str
 	defer rows.Close()
 
 	type rule struct {
-		pattern, reply, matchType string
+		pattern, reply, matchType, replyType string
 	}
 	var matched *rule
 	lower := strings.ToLower(incomingContent)
 	for rows.Next() {
 		var r rule
-		if err := rows.Scan(&r.pattern, &r.reply, &r.matchType); err != nil {
+		if err := rows.Scan(&r.pattern, &r.reply, &r.matchType, &r.replyType); err != nil {
 			continue
 		}
 		p := strings.ToLower(r.pattern)
@@ -230,14 +230,26 @@ func (s *MessageSimulator) checkAndAutoReply(conversationID, incomingContent str
 	}
 
 	replyContent := matched.reply
+	replyType := matched.replyType
+	if replyType == "" {
+		replyType = "text"
+	}
 	go func() {
-		// 模拟人工延迟 1-3 秒
 		time.Sleep(time.Duration(1+rand.Intn(3)) * time.Second)
 		now := time.Now().Format(time.RFC3339)
+
+		displayContent := replyContent
+		switch replyType {
+		case "image":
+			displayContent = "[图片]"
+		case "file":
+			displayContent = "[文件]"
+		}
+
 		result, err := s.db.Exec(
 			`INSERT INTO messages (conversation_id, sender_id, sender_name, msg_type, content, is_from_self, send_status, created_at)
-			 VALUES (?, 'mock_self', '我', 'text', ?, 1, 'sent', ?)`,
-			conversationID, replyContent, now,
+			 VALUES (?, 'mock_self', '我', ?, ?, 1, 'sent', ?)`,
+			conversationID, replyType, replyContent, now,
 		)
 		if err != nil {
 			return
@@ -245,9 +257,9 @@ func (s *MessageSimulator) checkAndAutoReply(conversationID, incomingContent str
 		msgID, _ := result.LastInsertId()
 		_, _ = s.db.Exec(
 			`UPDATE conversations SET last_message = ?, last_message_at = ?, updated_at = ? WHERE id = ?`,
-			replyContent, now, now, conversationID,
+			displayContent, now, now, conversationID,
 		)
-		logger.Debug("Auto-reply sent", "conversation", conversationID, "reply", replyContent)
+		logger.Debug("Auto-reply sent", "conversation", conversationID, "type", replyType, "reply", replyContent)
 
 		if s.broadcast != nil {
 			s.broadcast("event.new_message", map[string]interface{}{
@@ -257,7 +269,7 @@ func (s *MessageSimulator) checkAndAutoReply(conversationID, incomingContent str
 					"conversation_id": conversationID,
 					"sender_id":       "mock_self",
 					"sender_name":     "我",
-					"msg_type":        "text",
+					"msg_type":        replyType,
 					"content":         replyContent,
 					"is_from_self":    true,
 					"created_at":      now,

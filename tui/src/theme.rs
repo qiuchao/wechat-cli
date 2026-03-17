@@ -1,4 +1,5 @@
 use ratatui::style::Color;
+use crate::config::{CustomThemeConfig, parse_color};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ThemeKind {
@@ -6,6 +7,7 @@ pub enum ThemeKind {
     Light,
     Solarized,
     Nord,
+    Custom,
 }
 
 impl ThemeKind {
@@ -15,6 +17,7 @@ impl ThemeKind {
             "light" => Some(Self::Light),
             "solarized" | "solar" => Some(Self::Solarized),
             "nord" => Some(Self::Nord),
+            "custom" => Some(Self::Custom),
             _ => None,
         }
     }
@@ -25,6 +28,7 @@ impl ThemeKind {
             Self::Light => "Light",
             Self::Solarized => "Solarized",
             Self::Nord => "Nord",
+            Self::Custom => "Custom",
         }
     }
 }
@@ -144,6 +148,25 @@ impl Theme {
             ThemeKind::Light => Self::light(),
             ThemeKind::Solarized => Self::solarized(),
             ThemeKind::Nord => Self::nord(),
+            ThemeKind::Custom => Self::dark(),
         }
+    }
+
+    /// Apply custom overrides from TOML config on top of a base theme.
+    pub fn apply_custom(&mut self, custom: &CustomThemeConfig) {
+        self.kind = ThemeKind::Custom;
+        if let Some(ref c) = custom.bg { if let Some(v) = parse_color(c) { self.bg = v; } }
+        if let Some(ref c) = custom.fg { if let Some(v) = parse_color(c) { self.fg = v; } }
+        if let Some(ref c) = custom.border { if let Some(v) = parse_color(c) { self.border = v; } }
+        if let Some(ref c) = custom.title { if let Some(v) = parse_color(c) { self.title = v; } }
+        if let Some(ref c) = custom.selected_bg { if let Some(v) = parse_color(c) { self.selected_bg = v; } }
+        if let Some(ref c) = custom.unread_badge { if let Some(v) = parse_color(c) { self.unread_badge = v; } }
+        if let Some(ref c) = custom.input_bg { if let Some(v) = parse_color(c) { self.input_bg = v; } }
+        if let Some(ref c) = custom.input_fg { if let Some(v) = parse_color(c) { self.input_fg = v; } }
+        if let Some(ref c) = custom.status_online { if let Some(v) = parse_color(c) { self.status_online = v; } }
+        if let Some(ref c) = custom.status_offline { if let Some(v) = parse_color(c) { self.status_offline = v; } }
+        if let Some(ref c) = custom.dim { if let Some(v) = parse_color(c) { self.dim = v; } }
+        if let Some(ref c) = custom.timestamp { if let Some(v) = parse_color(c) { self.timestamp = v; } }
+        if let Some(ref c) = custom.pinned_bg { if let Some(v) = parse_color(c) { self.pinned_bg = v; } }
     }
 }

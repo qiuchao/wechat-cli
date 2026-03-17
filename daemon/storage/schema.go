@@ -111,6 +111,14 @@ func InitAccountDB(db *sql.DB) error {
 		end_time TEXT DEFAULT '07:00'
 	);
 	INSERT OR IGNORE INTO dnd_settings (id) VALUES (1);
+
+	CREATE TABLE IF NOT EXISTS notification_settings (
+		conversation_id TEXT PRIMARY KEY,
+		notify_mode TEXT DEFAULT 'default',
+		sound_enabled INTEGER DEFAULT 1,
+		preview_enabled INTEGER DEFAULT 1
+	);
+	
 	`
 	if _, err := db.Exec(schema); err != nil {
 		return err
@@ -124,6 +132,7 @@ func InitAccountDB(db *sql.DB) error {
 	_, _ = db.Exec(`ALTER TABLE contacts ADD COLUMN city TEXT`)
 	_, _ = db.Exec(`ALTER TABLE contacts ADD COLUMN country TEXT`)
 	_, _ = db.Exec(`ALTER TABLE contacts ADD COLUMN star INTEGER DEFAULT 0`)
+	_, _ = db.Exec(`ALTER TABLE auto_replies ADD COLUMN reply_type TEXT DEFAULT 'text'`)
 
 	// FTS5 全文搜索（可选，部分 SQLite 构建不含 fts5）
 	// 只有 FTS 表创建成功时才创建 trigger，避免触发器在 FTS 表不存在时报错
