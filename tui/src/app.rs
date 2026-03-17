@@ -2,6 +2,9 @@ use chrono::Datelike;
 use serde::Deserialize;
 use unicode_width::UnicodeWidthStr;
 
+/// message_scroll 的"底部对齐"哨兵值（足够大，渲染时 clamp 到实际最大）
+pub const MSG_SCROLL_BOTTOM: usize = usize::MAX / 2;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ViewMode {
     Conversations,
@@ -46,6 +49,7 @@ pub enum InputMode {
 pub enum FocusPane {
     ConversationList,
     MessageList,
+    InputBox,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -149,6 +153,20 @@ pub struct Contact {
     pub contact_type: String,
     #[serde(default)]
     pub signature: String,
+    /// 性别：0=未知 1=男 2=女
+    #[serde(default)]
+    pub sex: i64,
+    #[serde(default)]
+    pub province: String,
+    #[serde(default)]
+    pub city: String,
+    #[serde(default)]
+    pub country: String,
+    /// 是否星标好友
+    #[serde(default)]
+    pub star: bool,
+    #[serde(default)]
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -174,6 +192,15 @@ pub struct Message {
     pub original_content: String,
     #[serde(default)]
     pub created_at: String,
+    /// 引用的消息 ID (0 表示没有引用)
+    #[serde(default)]
+    pub reply_to_id: i64,
+    /// 引用的消息内容快照（daemon 可能直接返回，否则由 TUI 查找）
+    #[serde(default)]
+    pub reply_to_content: String,
+    /// 引用消息的发送者名
+    #[serde(default)]
+    pub reply_to_sender: String,
     /// 仅本地状态，不从服务端反序列化
     #[serde(skip)]
     pub send_status: Option<SendStatus>,
@@ -195,7 +222,20 @@ pub struct App {
     pub current_conversation_id: Option<String>,
     pub current_conversation_name: String,
     pub messages: Vec<Message>,
+    /// 消息列表行级滚动偏移（从顶部算，0 = 显示最开头）
     pub message_scroll: usize,
+    /// 每帧由渲染层写入：消息面板实际可用行数（精确值）
+    pub msg_viewport_height: std::cell::Cell<usize>,
+    /// 每帧由渲染层写入：每条消息占用的行数（用于 ensure_selected_visible）
+    pub msg_line_heights: Vec<usize>,
+    /// 每帧由渲染层写入：消息列表实际渲染的总行数
+    pub msg_total_lines: std::cell::Cell<usize>,
+    /// 每帧由渲染层写入：每条消息在 all_lines 中的起始行号（精确值）
+    pub msg_start_lines: std::cell::Cell<Vec<usize>>,
+    /// 打开会话时记录的未读数，用于在消息列表里插入未读分割线
+    pub unread_marker_count: i64,
+    /// 未读分割线对应的消息索引（该索引及之后的消息是未读的）
+    pub unread_marker_index: Option<usize>,
 
     pub selected_message: Option<usize>,
     pub message_action: MessageAction,
@@ -208,17 +248,27 @@ pub struct App {
     pub input_row: usize,
     /// 当前光标在该行的字符位置
     pub cursor_position: usize,
+    /// 输入框垂直滚动偏移（超出最大高度时用）
+    pub input_scroll: usize,
+    /// 输入框最大显示行数（超出后滚动）
+    pub input_max_lines: usize,
+    /// 渲染层写回：输入框实际可显示的内容行数（含顶部提示行修正）
+    pub input_viewport_h: std::cell::Cell<usize>,
 
     /// 命令输入内容（/ 后面的字符串）
     pub command_input: String,
+    /// 当前命令建议列表选中索引（None = 无选中）
+    pub command_suggestion_idx: Option<usize>,
 
     /// 当前高亮的搜索词（跳转后保留用于高亮）
     pub highlight_query: String,
     /// 搜索查询词
     pub search_query: String,
-    /// 搜索结果
+    /// 消息搜索结果
     pub search_results: Vec<Message>,
-    /// 搜索结果选中索引
+    /// 联系人/会话搜索结果（在会话列表中模糊匹配名称）
+    pub search_conv_results: Vec<Conversation>,
+    /// 搜索结果选中索引（联系人结果在前，消息结果在后）
     pub search_selected: usize,
     /// 搜索模式：true = 会话内，false = 全局
     pub search_in_conversation: bool,
@@ -227,8 +277,14 @@ pub struct App {
 
     /// 转发选择器：选中的会话索引
     pub forward_selected: usize,
-    /// 待转发的消息
+    /// 待转发的消息（单条转发）
     pub forward_message: Option<Message>,
+    /// 多选消息：选中的消息索引集合（用于批量转发）
+    pub multi_selected: std::collections::HashSet<usize>,
+    /// 是否处于多选模式
+    pub multi_select_mode: bool,
+    /// 待批量转发的消息列表
+    pub forward_messages: Vec<Message>,
 
     /// 好友列表
     pub contacts: Vec<Contact>,
@@ -319,22 +375,36 @@ impl App {
             current_conversation_id: None,
             current_conversation_name: String::new(),
             messages: Vec::new(),
-            message_scroll: 0,
+            message_scroll: MSG_SCROLL_BOTTOM,
+            msg_viewport_height: std::cell::Cell::new(20),
+            msg_line_heights: Vec::new(),
+            msg_total_lines: std::cell::Cell::new(0),
+            msg_start_lines: std::cell::Cell::new(Vec::new()),
+            unread_marker_count: 0,
+            unread_marker_index: None,
             selected_message: None,
             message_action: MessageAction::None,
             reply_to: None,
             input_lines: vec![String::new()],
             input_row: 0,
             cursor_position: 0,
+            input_scroll: 0,
+            input_max_lines: 20,
+            input_viewport_h: std::cell::Cell::new(20),
             command_input: String::new(),
+            command_suggestion_idx: None,
             highlight_query: String::new(),
             search_query: String::new(),
             search_results: Vec::new(),
+            search_conv_results: Vec::new(),
             search_selected: 0,
             search_in_conversation: false,
             search_sender_filter: String::new(),
             forward_selected: 0,
             forward_message: None,
+            multi_selected: std::collections::HashSet::new(),
+            multi_select_mode: false,
+            forward_messages: Vec::new(),
             has_more_messages: false,
             loading_more: false,
             mention_state: MentionState::Inactive,
@@ -375,20 +445,68 @@ impl App {
 
     // ─── 焦点切换 ────────────────────────────────────────────────────────────
 
+    /// 保底：确保当前 focus_pane 对当前 view_mode 是合法的，否则重置到默认值
+    pub fn ensure_valid_focus(&mut self) {
+        let valid = match self.view_mode {
+            ViewMode::Chat => matches!(
+                self.focus_pane,
+                FocusPane::ConversationList | FocusPane::MessageList | FocusPane::InputBox
+            ),
+            ViewMode::Conversations => self.focus_pane == FocusPane::ConversationList,
+            // 其他全屏模式不依赖 focus_pane
+            _ => true,
+        };
+        if !valid {
+            self.focus_pane = match self.view_mode {
+                ViewMode::Chat => FocusPane::ConversationList,
+                _ => FocusPane::ConversationList,
+            };
+            self.input_mode = InputMode::Normal;
+        }
+    }
+
     pub fn cycle_focus_forward(&mut self) {
         if self.view_mode != ViewMode::Chat {
             return;
         }
-        self.focus_pane = match self.focus_pane {
-            FocusPane::ConversationList => FocusPane::MessageList,
-            FocusPane::MessageList => FocusPane::ConversationList,
-        };
         self.message_action = MessageAction::None;
-        self.input_mode = InputMode::Normal;
+        self.focus_pane = match self.focus_pane {
+            FocusPane::ConversationList => {
+                self.selected_message = None;
+                self.input_mode = InputMode::Normal;
+                FocusPane::MessageList
+            }
+            FocusPane::MessageList => {
+                self.input_mode = InputMode::Editing;
+                FocusPane::InputBox
+            }
+            FocusPane::InputBox => {
+                self.input_mode = InputMode::Normal;
+                FocusPane::ConversationList
+            }
+        };
     }
 
     pub fn cycle_focus_backward(&mut self) {
-        self.cycle_focus_forward();
+        if self.view_mode != ViewMode::Chat {
+            return;
+        }
+        self.message_action = MessageAction::None;
+        self.focus_pane = match self.focus_pane {
+            FocusPane::ConversationList => {
+                self.input_mode = InputMode::Editing;
+                FocusPane::InputBox
+            }
+            FocusPane::MessageList => {
+                self.input_mode = InputMode::Normal;
+                FocusPane::ConversationList
+            }
+            FocusPane::InputBox => {
+                self.input_mode = InputMode::Normal;
+                self.selected_message = None;
+                FocusPane::MessageList
+            }
+        };
     }
 
     // ─── 会话导航 ─────────────────────────────────────────────────────────────
@@ -407,6 +525,17 @@ impl App {
         }
     }
 
+    pub fn move_conversation_page_up(&mut self, page: usize) {
+        self.selected_conversation = self.selected_conversation.saturating_sub(page);
+    }
+
+    pub fn move_conversation_page_down(&mut self, page: usize) {
+        if !self.conversations.is_empty() {
+            self.selected_conversation = (self.selected_conversation + page)
+                .min(self.conversations.len() - 1);
+        }
+    }
+
     pub fn open_conversation(&mut self) {
         if self.conversations.is_empty() {
             return;
@@ -416,9 +545,15 @@ impl App {
         self.current_conversation_name = conv.display_name.clone();
         self.messages.clear();
         self.message_scroll = 0;
+        // 记录打开时的未读数，等消息加载完后计算分割线位置
+        self.unread_marker_count = conv.unread_count;
+        self.unread_marker_index = None;
         self.selected_message = None;
         self.message_action = MessageAction::None;
         self.reply_to = None;
+        self.multi_select_mode = false;
+        self.multi_selected.clear();
+        self.message_scroll = MSG_SCROLL_BOTTOM;
         self.has_more_messages = false;
         self.loading_more = false;
         self.highlight_query.clear();
@@ -431,6 +566,8 @@ impl App {
         };
         self.input_row = self.input_lines.len().saturating_sub(1);
         self.cursor_position = self.current_line().chars().count();
+        self.input_scroll = 0;
+        self.scroll_input_to_cursor();
         self.view_mode = ViewMode::Chat;
         self.input_mode = InputMode::Normal;
         self.focus_pane = FocusPane::MessageList;
@@ -450,47 +587,127 @@ impl App {
 
     // ─── 消息导航 ─────────────────────────────────────────────────────────────
 
+    fn is_selectable_msg(msg: &Message) -> bool {
+        !matches!(msg.msg_type.as_str(), "system" | "tickle")
+    }
+
     pub fn move_message_up(&mut self) {
         if self.messages.is_empty() {
             return;
         }
-        match self.selected_message {
-            None => {
-                self.selected_message = Some(self.messages.len() - 1);
+        let start = match self.selected_message {
+            None => self.messages.len(),
+            Some(i) => i,
+        };
+        let mut idx = start;
+        loop {
+            if idx == 0 {
+                break;
             }
-            Some(i) if i > 0 => {
-                self.selected_message = Some(i - 1);
+            idx -= 1;
+            if Self::is_selectable_msg(&self.messages[idx]) {
+                self.selected_message = Some(idx);
+                break;
             }
-            _ => {}
         }
         self.message_action = MessageAction::None;
+        self.ensure_selected_visible();
     }
 
     pub fn move_message_down(&mut self) {
         if self.messages.is_empty() {
             return;
         }
-        match self.selected_message {
+        let start = match self.selected_message {
             None => {
-                self.selected_message = Some(self.messages.len() - 1);
+                let mut found = None;
+                for i in (0..self.messages.len()).rev() {
+                    if Self::is_selectable_msg(&self.messages[i]) {
+                        found = Some(i);
+                        break;
+                    }
+                }
+                self.selected_message = found;
+                self.message_action = MessageAction::None;
+                self.ensure_selected_visible();
+                return;
             }
-            Some(i) if i + 1 < self.messages.len() => {
-                self.selected_message = Some(i + 1);
+            Some(i) => i,
+        };
+        for idx in (start + 1)..self.messages.len() {
+            if Self::is_selectable_msg(&self.messages[idx]) {
+                self.selected_message = Some(idx);
+                break;
             }
-            _ => {}
         }
         self.message_action = MessageAction::None;
+        self.ensure_selected_visible();
+    }
+
+    /// 确保当前选中的消息在视口内，必要时调整 message_scroll
+    pub fn ensure_selected_visible(&mut self) {
+        let Some(sel_idx) = self.selected_message else { return };
+        let vh = self.msg_viewport_height.get().max(3);
+        let total = self.msg_total_lines.get();
+
+        // 使用渲染层写回的精确起始行号表
+        let start_lines = self.msg_start_lines.take();
+        if start_lines.len() <= sel_idx {
+            self.msg_start_lines.set(start_lines);
+            return;
+        }
+
+        let sel_start = start_lines[sel_idx];
+        // 下一条消息的起始行就是当前消息的结束行；最后一条用 total
+        let sel_end = if sel_idx + 1 < start_lines.len() {
+            start_lines[sel_idx + 1]
+        } else {
+            total
+        };
+        self.msg_start_lines.set(start_lines);
+
+        if sel_end == sel_start {
+            return; // 空消息，跳过
+        }
+
+        let view_top = self.message_scroll;
+        let view_bot = self.message_scroll + vh;
+
+        if sel_start < view_top {
+            // 消息在视口上方，滚到消息顶部
+            self.message_scroll = sel_start;
+        } else if sel_end > view_bot {
+            // 消息在视口下方，滚动使消息底部刚好可见
+            self.message_scroll = sel_end.saturating_sub(vh);
+        }
+        // 限制不超过底部
+        if total > vh {
+            let max_scroll = total - vh;
+            if self.message_scroll > max_scroll {
+                self.message_scroll = max_scroll;
+            }
+        }
     }
 
     pub fn deselect_message(&mut self) {
         self.selected_message = None;
         self.message_action = MessageAction::None;
+        // 多选模式下 Esc 先退出多选，再取消选中
+        if self.multi_select_mode {
+            self.cancel_multi_select();
+        }
     }
 
     // ─── 消息操作菜单 ─────────────────────────────────────────────────────────
 
     pub fn open_message_menu(&mut self) {
-        if self.selected_message.is_some() {
+        if let Some(idx) = self.selected_message {
+            if let Some(msg) = self.messages.get(idx) {
+                // 系统消息和拍一拍不支持操作菜单
+                if matches!(msg.msg_type.as_str(), "system" | "tickle") {
+                    return;
+                }
+            }
             self.message_action = MessageAction::Menu(0);
         }
     }
@@ -498,13 +715,16 @@ impl App {
     pub fn menu_items(&self) -> Vec<&'static str> {
         if let Some(idx) = self.selected_message {
             if let Some(msg) = self.messages.get(idx) {
-                if msg.is_from_self && !msg.is_revoked {
-                    return vec!["引用回复", "转发消息", "撤回消息"];
+                if matches!(msg.msg_type.as_str(), "system" | "tickle") {
+                    return vec![];
                 }
-                return vec!["引用回复", "转发消息"];
+                if msg.is_from_self && !msg.is_revoked {
+                    return vec!["复制文本", "引用回复", "转发消息", "撤回消息"];
+                }
+                return vec!["复制文本", "引用回复", "转发消息"];
             }
         }
-        vec!["引用回复", "转发消息"]
+        vec!["复制文本", "引用回复", "转发消息"]
     }
 
     pub fn menu_up(&mut self) {
@@ -556,6 +776,7 @@ impl App {
         if let Some(idx) = self.selected_message {
             if let Some(msg) = self.messages.get(idx) {
                 self.forward_message = Some(msg.clone());
+                self.forward_messages.clear(); // 确保不混入旧的批量选择
                 self.forward_selected = self.selected_conversation;
                 self.message_action = MessageAction::None;
                 self.view_mode = ViewMode::ForwardPicker;
@@ -579,7 +800,59 @@ impl App {
 
     pub fn cancel_forward(&mut self) {
         self.forward_message = None;
+        self.forward_messages.clear();
         self.view_mode = ViewMode::Chat;
+    }
+
+    // ─── 多选模式 ─────────────────────────────────────────────────────────────
+
+    /// 切换当前选中消息的多选状态
+    pub fn toggle_multi_select(&mut self) {
+        if let Some(idx) = self.selected_message {
+            if let Some(msg) = self.messages.get(idx) {
+                if matches!(msg.msg_type.as_str(), "system" | "tickle") {
+                    return;
+                }
+            }
+            if self.multi_selected.contains(&idx) {
+                self.multi_selected.remove(&idx);
+                if self.multi_selected.is_empty() {
+                    self.multi_select_mode = false;
+                }
+            } else {
+                self.multi_selected.insert(idx);
+                self.multi_select_mode = true;
+            }
+        }
+    }
+
+    /// 退出多选模式，清空选集
+    pub fn cancel_multi_select(&mut self) {
+        self.multi_select_mode = false;
+        self.multi_selected.clear();
+    }
+
+    /// 启动多选转发：收集所有已选消息（按时间顺序），进入转发选择器
+    pub fn start_multi_forward(&mut self) {
+        if self.multi_selected.is_empty() {
+            return;
+        }
+        let mut indices: Vec<usize> = self.multi_selected.iter().copied().collect();
+        indices.sort_unstable();
+        self.forward_messages = indices
+            .iter()
+            .filter_map(|&i| self.messages.get(i).cloned())
+            .filter(|m| !m.content.is_empty())
+            .collect();
+        if self.forward_messages.is_empty() {
+            return;
+        }
+        self.forward_message = None;
+        self.forward_selected = self.selected_conversation;
+        self.message_action = MessageAction::None;
+        self.multi_select_mode = false;
+        self.multi_selected.clear();
+        self.view_mode = ViewMode::ForwardPicker;
     }
 
     // ─── 搜索 ─────────────────────────────────────────────────────────────────
@@ -587,10 +860,16 @@ impl App {
     pub fn open_search(&mut self, in_conversation: bool) {
         self.search_query.clear();
         self.search_results.clear();
+        self.search_conv_results.clear();
         self.search_selected = 0;
         self.search_in_conversation = in_conversation;
         self.search_sender_filter.clear();
         self.view_mode = ViewMode::Search;
+    }
+
+    /// 联系人+消息搜索结果总数
+    pub fn search_total(&self) -> usize {
+        self.search_conv_results.len() + self.search_results.len()
     }
 
     pub fn search_up(&mut self) {
@@ -600,36 +879,40 @@ impl App {
     }
 
     pub fn search_down(&mut self) {
-        if !self.search_results.is_empty()
-            && self.search_selected < self.search_results.len() - 1
-        {
+        let total = self.search_total();
+        if total > 0 && self.search_selected + 1 < total {
             self.search_selected += 1;
         }
     }
 
     pub fn close_search(&mut self) {
         self.search_results.clear();
+        self.search_conv_results.clear();
         self.search_query.clear();
         self.view_mode = if self.current_conversation_id.is_some() {
             ViewMode::Chat
         } else {
             ViewMode::Conversations
         };
+        self.ensure_valid_focus();
     }
 
     // ─── 命令系统 ─────────────────────────────────────────────────────────────
 
     pub fn start_command(&mut self) {
         self.command_input.clear();
+        self.command_suggestion_idx = None;
         self.input_mode = InputMode::Command;
     }
 
     pub fn command_push(&mut self, c: char) {
         self.command_input.push(c);
+        self.command_suggestion_idx = None; // 输入变化时重置选中
     }
 
     pub fn command_pop(&mut self) {
         self.command_input.pop();
+        self.command_suggestion_idx = None;
     }
 
     pub fn get_command(&self) -> String {
@@ -638,7 +921,85 @@ impl App {
 
     pub fn cancel_command(&mut self) {
         self.command_input.clear();
+        self.command_suggestion_idx = None;
         self.input_mode = InputMode::Normal;
+    }
+
+    /// 所有可用命令：(命令名, 参数提示, 描述)
+    pub fn all_commands() -> &'static [(&'static str, &'static str, &'static str)] {
+        &[
+            ("theme",     "<dark|light|solarized|nord>", "切换主题"),
+            ("search",    "[关键词]",                     "全局搜索消息/联系人"),
+            ("contacts",  "[friend|group|official]",     "打开联系人列表"),
+            ("info",      "",                             "查看当前会话统计"),
+            ("members",   "",                             "查看群成员列表"),
+            ("requests",  "",                             "好友请求列表"),
+            ("notify",    "<on|off>",                     "开关桌面通知"),
+            ("dnd",       "[on|off|HH:MM-HH:MM]",        "免打扰设置"),
+            ("autoreply", "[list|add|del]",               "自动回复规则"),
+            ("account",   "[list|add|switch]",            "账号管理"),
+            ("export",    "[json|html|csv]",              "导出聊天记录"),
+            ("sendimg",   "<图片路径>",                    "发送图片"),
+            ("sendfile",  "<文件路径>",                    "发送文件"),
+            ("clear",     "",                             "清空输入"),
+            ("help",      "",                             "显示帮助"),
+            ("logout",    "",                             "登出当前账号"),
+        ]
+    }
+
+    /// 根据当前输入过滤命令建议（只匹配第一个词，即命令名部分）
+    pub fn command_suggestions(&self) -> Vec<(&'static str, &'static str, &'static str)> {
+        // 只取输入的第一个词来匹配命令名
+        let query = self.command_input
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_lowercase();
+        if query.is_empty() {
+            return Self::all_commands().to_vec();
+        }
+        Self::all_commands()
+            .iter()
+            .filter(|(name, _, _)| name.starts_with(query.as_str()))
+            .copied()
+            .collect()
+    }
+
+    /// 在建议列表中向上导航
+    pub fn command_suggestion_up(&mut self) {
+        let suggestions = self.command_suggestions();
+        if suggestions.is_empty() { return; }
+        self.command_suggestion_idx = Some(match self.command_suggestion_idx {
+            None | Some(0) => suggestions.len() - 1,
+            Some(i) => i - 1,
+        });
+    }
+
+    /// 在建议列表中向下导航
+    pub fn command_suggestion_down(&mut self) {
+        let suggestions = self.command_suggestions();
+        if suggestions.is_empty() { return; }
+        self.command_suggestion_idx = Some(match self.command_suggestion_idx {
+            None => 0,
+            Some(i) => (i + 1) % suggestions.len(),
+        });
+    }
+
+    /// 用选中的建议补全命令名（保留已有参数部分）
+    pub fn apply_command_suggestion(&mut self) {
+        let suggestions = self.command_suggestions();
+        let idx = match self.command_suggestion_idx {
+            Some(i) if i < suggestions.len() => i,
+            _ => return,
+        };
+        let (name, _, _) = suggestions[idx];
+        // 保留命令名之后的参数
+        let rest = self.command_input
+            .find(' ')
+            .map(|p| self.command_input[p..].to_string())
+            .unwrap_or_default();
+        self.command_input = format!("{}{}", name, rest);
+        self.command_suggestion_idx = None;
     }
 
     // ─── 多行输入 ─────────────────────────────────────────────────────────────
@@ -671,13 +1032,32 @@ impl App {
         self.cursor_position += 1;
     }
 
-    /// Shift+Enter：在当前位置换行
+    /// Shift+Enter / Enter：在当前位置换行
     pub fn insert_newline(&mut self) {
         let idx = self.byte_index();
         let rest = self.input_lines[self.input_row].split_off(idx);
         self.input_row += 1;
         self.input_lines.insert(self.input_row, rest);
         self.cursor_position = 0;
+        self.scroll_input_to_cursor();
+    }
+
+    /// 插入一段可能包含换行的文本（用于粘贴）
+    pub fn insert_str(&mut self, s: &str) {
+        // 统一处理 \r\n、\r、\n 三种换行符
+        let normalized = s.replace("\r\n", "\n").replace('\r', "\n");
+        for (i, part) in normalized.split('\n').enumerate() {
+            if i > 0 {
+                self.insert_newline();
+            }
+            if part.is_empty() {
+                continue;
+            }
+            let byte_idx = self.byte_index();
+            self.input_lines[self.input_row].insert_str(byte_idx, part);
+            self.cursor_position += part.chars().count();
+        }
+        self.scroll_input_to_cursor();
     }
 
     pub fn delete_char(&mut self) {
@@ -693,6 +1073,7 @@ impl App {
             let prev_len = self.input_lines[self.input_row].chars().count();
             self.input_lines[self.input_row].push_str(&current);
             self.cursor_position = prev_len;
+            self.scroll_input_to_cursor();
         }
     }
 
@@ -718,6 +1099,7 @@ impl App {
         } else if self.input_row > 0 {
             self.input_row -= 1;
             self.cursor_position = self.current_line().chars().count();
+            self.scroll_input_to_cursor();
         }
     }
 
@@ -728,6 +1110,7 @@ impl App {
         } else if self.input_row + 1 < self.input_lines.len() {
             self.input_row += 1;
             self.cursor_position = 0;
+            self.scroll_input_to_cursor();
         }
     }
 
@@ -739,10 +1122,31 @@ impl App {
         self.cursor_position = self.current_line().chars().count();
     }
 
+    /// 上移一行（多行输入内行间移动）
+    pub fn move_input_row_up(&mut self) {
+        if self.input_row > 0 {
+            self.input_row -= 1;
+            let new_len = self.input_lines[self.input_row].chars().count();
+            self.cursor_position = self.cursor_position.min(new_len);
+            self.scroll_input_to_cursor();
+        }
+    }
+
+    /// 下移一行（多行输入内行间移动）
+    pub fn move_input_row_down(&mut self) {
+        if self.input_row + 1 < self.input_lines.len() {
+            self.input_row += 1;
+            let new_len = self.input_lines[self.input_row].chars().count();
+            self.cursor_position = self.cursor_position.min(new_len);
+            self.scroll_input_to_cursor();
+        }
+    }
+
     pub fn clear_input(&mut self) {
         self.input_lines = vec![String::new()];
         self.input_row = 0;
         self.cursor_position = 0;
+        self.input_scroll = 0;
     }
 
     /// 获取完整输入内容并清空
@@ -762,6 +1166,20 @@ impl App {
         self.input_lines.len()
     }
 
+    /// 根据当前 input_row 调整 input_scroll，使光标始终可见
+    pub fn scroll_input_to_cursor(&mut self) {
+        // 优先使用渲染层写回的实际视口高度，否则退回 input_max_lines
+        let vh = {
+            let v = self.input_viewport_h.get();
+            if v > 0 { v } else { self.input_max_lines }
+        };
+        if self.input_row < self.input_scroll {
+            self.input_scroll = self.input_row;
+        } else if self.input_row >= self.input_scroll + vh {
+            self.input_scroll = self.input_row + 1 - vh;
+        }
+    }
+
     pub fn visual_cursor_position(&self) -> usize {
         let before: String = self
             .current_line()
@@ -774,11 +1192,58 @@ impl App {
     // ─── 滚动 ─────────────────────────────────────────────────────────────────
 
     pub fn scroll_messages_up(&mut self) {
-        self.message_scroll = self.message_scroll.saturating_add(3);
+        let vh = self.msg_viewport_height.get().max(3);
+        let step = vh.saturating_sub(2).max(3);
+        let total = {
+            let t = self.msg_total_lines.get();
+            if t > 0 { t } else {
+                self.msg_line_heights.iter().sum::<usize>().max(self.messages.len() * 3)
+            }
+        };
+        let current = if self.message_scroll >= MSG_SCROLL_BOTTOM {
+            total.saturating_sub(vh)
+        } else {
+            self.message_scroll
+        };
+        self.message_scroll = current.saturating_sub(step);
+        self.selected_message = None;
+        self.message_action = MessageAction::None;
     }
 
     pub fn scroll_messages_down(&mut self) {
-        self.message_scroll = self.message_scroll.saturating_sub(3);
+        let vh = self.msg_viewport_height.get().max(3);
+        let step = vh.saturating_sub(2).max(3);
+        if self.message_scroll >= MSG_SCROLL_BOTTOM {
+            return;
+        }
+        let new_scroll = self.message_scroll.saturating_add(step);
+        let total = {
+            let t = self.msg_total_lines.get();
+            if t > 0 { t } else {
+                self.msg_line_heights.iter().sum::<usize>().max(self.messages.len() * 3)
+            }
+        };
+        let max_scroll = total.saturating_sub(vh);
+        if new_scroll >= max_scroll {
+            self.message_scroll = MSG_SCROLL_BOTTOM;
+        } else {
+            self.message_scroll = new_scroll;
+        }
+        self.selected_message = None;
+        self.message_action = MessageAction::None;
+    }
+
+    /// 在绘制前调用：仅更新每条消息行高估算（视口高度由渲染层精确写入）
+    pub fn update_msg_layout(&mut self, _term_height: u16, _input_height: u16) {
+
+        // 估算每条消息行高：系统消息 2 行，普通消息 3 行（头+内容+空行）
+        self.msg_line_heights = self.messages.iter().map(|m| {
+            if matches!(m.msg_type.as_str(), "system" | "tickle") {
+                2
+            } else {
+                3
+            }
+        }).collect();
     }
 
     // ─── 事件处理 ─────────────────────────────────────────────────────────────
@@ -798,7 +1263,15 @@ impl App {
             .map(|c| c.id.clone());
 
         if let Some(pos) = self.conversations.iter().position(|c| c.id == conv.id) {
-            self.conversations[pos] = conv;
+            let existing = &mut self.conversations[pos];
+            // 保留本地已有的 display_name，防止 daemon 推送空名字时覆盖
+            let name = if conv.display_name.is_empty() {
+                existing.display_name.clone()
+            } else {
+                conv.display_name.clone()
+            };
+            *existing = conv;
+            existing.display_name = name;
         } else {
             self.conversations.push(conv);
         }
@@ -826,7 +1299,12 @@ impl App {
 
     pub fn close_contacts(&mut self) {
         self.contact_filter.clear();
-        self.view_mode = ViewMode::Conversations;
+        self.view_mode = if self.current_conversation_id.is_some() {
+            ViewMode::Chat
+        } else {
+            ViewMode::Conversations
+        };
+        self.ensure_valid_focus();
     }
 
     pub fn rebuild_contact_filter(&mut self) {
@@ -980,7 +1458,12 @@ impl App {
     }
 
     pub fn close_friend_requests(&mut self) {
-        self.view_mode = ViewMode::Conversations;
+        self.view_mode = if self.current_conversation_id.is_some() {
+            ViewMode::Chat
+        } else {
+            ViewMode::Conversations
+        };
+        self.ensure_valid_focus();
     }
 
     pub fn friend_request_up(&mut self) {
@@ -1016,7 +1499,12 @@ impl App {
     }
 
     pub fn close_auto_reply(&mut self) {
-        self.view_mode = ViewMode::Conversations;
+        self.view_mode = if self.current_conversation_id.is_some() {
+            ViewMode::Chat
+        } else {
+            ViewMode::Conversations
+        };
+        self.ensure_valid_focus();
     }
 
     pub fn auto_reply_up(&mut self) {
@@ -1096,6 +1584,25 @@ pub fn format_time(s: &str) -> String {
         }
     }
     String::new()
+}
+
+/// 将 created_at 解析为 Unix 时间戳（秒），解析失败返回 0
+pub fn parse_timestamp_secs(s: &str) -> i64 {
+    if s.is_empty() {
+        return 0;
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        return dt.timestamp();
+    }
+    let trimmed = s.split('.').next().unwrap_or(s);
+    // 无时区的时间戳当作本地时间，直接取 NaiveDateTime 的秒数作相对差值比较即可
+    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S") {
+        return dt.and_utc().timestamp();
+    }
+    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S") {
+        return dt.and_utc().timestamp();
+    }
+    0
 }
 
 /// 从 created_at 提取日期标签："今天"、"昨天"、"2025-01-15" 等

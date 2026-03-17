@@ -1,4 +1,4 @@
-use crate::app::{format_date_label, format_time, App, FocusPane, InputMode, MentionState, Message, MessageAction, SendStatus, ViewMode};
+use crate::app::{format_date_label, format_time, parse_timestamp_secs, App, FocusPane, InputMode, MentionState, Message, MessageAction, MSG_SCROLL_BOTTOM, SendStatus, ViewMode};
 use crate::theme::Theme;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -13,14 +13,18 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         return;
     }
 
-    let focused = app.view_mode == ViewMode::Chat
+    let msg_focused = app.view_mode == ViewMode::Chat
         && app.focus_pane == FocusPane::MessageList;
-    let border_color = if focused { theme.title } else { theme.border };
+    let input_focused = app.view_mode == ViewMode::Chat
+        && app.focus_pane == FocusPane::InputBox;
+    let msg_border_color = if msg_focused { theme.title } else { theme.border };
+    let input_border_color = if input_focused { theme.title } else { theme.border };
 
-    // 引用 banner 高度 + 多行输入高度
+    // 引用 banner 高度 + 多行输入高度（自动伸缩，最多 input_max_lines 行）
     let reply_height: u16 = if app.reply_to.is_some() { 2 } else { 0 };
-    let input_line_count = app.input_line_count().max(1) as u16;
-    let input_height = (input_line_count + 2).min(6); // 最多显示 4 行 + 边框
+    let content_lines = app.input_line_count().max(1);
+    let visible_lines = content_lines.min(app.input_max_lines) as u16;
+    let input_height = visible_lines + 2; // +2 for border
 
     let layout = Layout::default()
         .direction(Direction::Vertical)
@@ -31,13 +35,13 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         ])
         .split(area);
 
-    render_messages(frame, layout[0], app, theme, border_color);
+    render_messages(frame, layout[0], app, theme, msg_border_color);
 
     if app.reply_to.is_some() {
         render_reply_banner(frame, layout[1], app, theme);
     }
 
-    render_input(frame, layout[2], app, theme, border_color);
+    render_input(frame, layout[2], app, theme, input_border_color);
 
     if matches!(app.message_action, MessageAction::Menu(_)) {
         render_action_menu(frame, area, app, theme);
@@ -113,7 +117,7 @@ fn render_empty(frame: &mut Frame, area: Rect, theme: &Theme) {
         .border_style(Style::default().fg(theme.border))
         .style(Style::default().bg(theme.bg));
 
-    let text = Paragraph::new("← 选择一个会话开始聊天\nTab 切换焦点  / 搜索")
+    let text = Paragraph::new("← 选择一个会话开始聊天\nTab 切换焦点  Ctrl+F 搜索")
         .block(block)
         .style(Style::default().fg(theme.dim))
         .alignment(Alignment::Center);
@@ -137,6 +141,9 @@ fn render_messages(
     let inner_width = area.width.saturating_sub(2);
     let inner_height = area.height.saturating_sub(2) as usize;
 
+    // 把精确视口高度写回 app，供滚动逻辑使用（Cell 允许 &App 下写）
+    app.msg_viewport_height.set(inner_height);
+
     if app.messages.is_empty() {
         let empty = Paragraph::new("暂无消息")
             .block(block)
@@ -146,36 +153,15 @@ fn render_messages(
         return;
     }
 
-    // 虚拟滚动：大会话时只为可见区域附近的消息构建渲染行
-    let msg_count = app.messages.len();
-    let avg_lines_per_msg = 3usize;
-    let viewport_msgs = (inner_height / avg_lines_per_msg).max(10);
-    let buffer_factor = 2;
+    // 构建全部消息行（无虚拟裁剪，滚动靠行偏移实现）
+    let multi_selected_all: std::collections::HashSet<usize> = app.multi_selected.iter().copied().collect();
 
-    let (slice_start, slice_end, use_virtual) = if msg_count > viewport_msgs * buffer_factor {
-        let anchor = if app.message_scroll > 0 {
-            msg_count.saturating_sub(app.message_scroll / avg_lines_per_msg)
-        } else {
-            msg_count
-        };
-        let s = anchor.saturating_sub(viewport_msgs * buffer_factor);
-        let e = (anchor + viewport_msgs).min(msg_count);
-        (s, e, true)
-    } else {
-        (0, msg_count, false)
-    };
-
-    let selected_offset = if use_virtual {
-        app.selected_message.map(|idx| {
-            if idx >= slice_start { Some(idx - slice_start) } else { None }
-        }).flatten()
-    } else {
-        app.selected_message
-    };
-
-    let mut all_lines = build_message_lines(
-        &app.messages[slice_start..slice_end],
-        selected_offset,
+    let (mut all_lines, mut start_lines) = build_message_lines(
+        &app.messages,
+        app.selected_message,
+        app.unread_marker_index,
+        &multi_selected_all,
+        app.multi_select_mode,
         theme,
         inner_width,
         &app.highlight_query,
@@ -189,20 +175,35 @@ fn render_messages(
             ))
         } else {
             Line::from(Span::styled(
-                " ↑ k/PageUp 加载更多历史消息",
+                " ↑ PageUp 加载更多历史消息",
                 Style::default().fg(theme.dim),
             ))
         };
+        // 顶部插入一行提示，所有消息起始行号 +1
         all_lines.insert(0, hint);
+        for s in &mut start_lines {
+            *s += 1;
+        }
     }
+
     let total = all_lines.len();
+    // 把实际总行数和每条消息起始行号写回 app，供滚动逻辑使用
+    app.msg_total_lines.set(total);
+    app.msg_start_lines.set(start_lines);
 
-    let scroll = if use_virtual { 0 } else { app.message_scroll.min(total.saturating_sub(inner_height)) };
-    let end = total.saturating_sub(scroll);
-    let start = end.saturating_sub(inner_height);
+    let scroll = if total <= inner_height {
+        0
+    } else {
+        let bottom_aligned = total - inner_height;
+        if app.message_scroll >= MSG_SCROLL_BOTTOM {
+            // 哨兵：底部对齐（默认状态）
+            bottom_aligned
+        } else {
+            app.message_scroll.min(bottom_aligned)
+        }
+    };
 
-    let visible: Vec<Line> =
-        all_lines.into_iter().skip(start).take(end - start).collect();
+    let visible: Vec<Line> = all_lines.into_iter().skip(scroll).take(inner_height).collect();
 
     let paragraph = Paragraph::new(Text::from(visible)).block(block);
     frame.render_widget(paragraph, area);
@@ -255,14 +256,42 @@ fn render_input(
     let is_editing = app.view_mode == ViewMode::Chat && app.input_mode == InputMode::Editing;
 
     let active_border = if is_editing { theme.title } else { border_color };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(active_border))
-        .style(Style::default().bg(theme.input_bg));
+
+    // 标题显示当前行/总行数（多行时）
+    let total_lines = app.input_lines.len();
+    let block = if total_lines > 1 {
+        let over_max = total_lines > app.input_max_lines;
+        let scroll_hint = if app.input_scroll > 0 {
+            format!(" ↑{} ", app.input_scroll)
+        } else {
+            String::new()
+        };
+        let title = if over_max {
+            format!(
+                "{}第 {}/{} 行  超过 {} 行自动滚动",
+                scroll_hint,
+                app.input_row + 1,
+                total_lines,
+                app.input_max_lines,
+            )
+        } else {
+            format!("第 {}/{} 行  Shift+Enter 换行", app.input_row + 1, total_lines)
+        };
+        Block::default()
+            .title(Span::styled(title, Style::default().fg(theme.dim)))
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(active_border))
+            .style(Style::default().bg(theme.input_bg))
+    } else {
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(active_border))
+            .style(Style::default().bg(theme.input_bg))
+    };
 
     if !is_editing && app.input_is_empty() {
         let placeholder = Span::styled(
-            "i 输入  / 命令  Tab 切换面板",
+            "i/Enter 输入  Shift+Enter 换行  / 命令  Tab 切换面板",
             Style::default().fg(theme.dim),
         );
         frame.render_widget(
@@ -272,19 +301,45 @@ fn render_input(
         return;
     }
 
-    // 多行输入渲染
-    let lines: Vec<Line> = app
-        .input_lines
-        .iter()
-        .map(|l| Line::from(Span::styled(l.clone(), Style::default().fg(theme.input_fg))))
-        .collect();
+    let inner_h = area.height.saturating_sub(2) as usize;
+    let scroll = app.input_scroll;
+
+    // 有顶部提示行时实际内容区少 1 行
+    let has_top_hint = scroll > 0;
+    let content_h = if has_top_hint { inner_h.saturating_sub(1) } else { inner_h };
+
+    // 写回实际视口高度，供 scroll_input_to_cursor 下次使用
+    app.input_viewport_h.set(content_h.max(1));
+
+    let end = (scroll + content_h).min(app.input_lines.len());
+
+    // 只渲染可见的行切片
+    let mut lines: Vec<Line> = Vec::new();
+
+    // 顶部省略提示
+    if has_top_hint {
+        lines.push(Line::from(Span::styled(
+            format!("  ┄┄ 上方还有 {} 行 ┄┄", scroll),
+            Style::default().fg(theme.dim),
+        )));
+    }
+
+    let style = Style::default().fg(theme.input_fg).bg(theme.input_bg);
+    for raw_line in &app.input_lines[scroll..end] {
+        lines.push(Line::from(Span::styled(raw_line.clone(), style)));
+    }
 
     frame.render_widget(Paragraph::new(Text::from(lines)).block(block), area);
 
     if is_editing {
+        // 光标 y：border(1) + 顶部省略行(if any) + (cursor_row - scroll)
+        let top_hint: u16 = if has_top_hint { 1 } else { 0 };
+        let cursor_y_in_box = (app.input_row - scroll) as u16;
         let x = area.x + 1 + app.visual_cursor_position() as u16;
-        let y = area.y + 1 + app.input_row as u16;
-        frame.set_cursor_position((x, y));
+        let y = area.y + 1 + top_hint + cursor_y_in_box;
+        if y < area.y + area.height.saturating_sub(1) {
+            frame.set_cursor_position((x, y));
+        }
     }
 }
 
@@ -326,33 +381,55 @@ fn render_action_menu(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
 }
 
 fn render_mention_picker(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
-    if app.mention_filtered.is_empty() && !app.group_members.is_empty() {
-        return; // 过滤无结果时不显示
+    // 没有匹配结果时不显示（但如果群成员还没加载 filtered 也是空，显示"加载中"提示）
+    if app.mention_filtered.is_empty() {
+        if app.group_members.is_empty() {
+            // 成员尚未加载，显示提示
+            let popup_h = 3u16;
+            let popup_w = 20u16;
+            let x = area.x + 2;
+            let y = area.y + area.height.saturating_sub(popup_h + 3);
+            let popup = Rect { x, y, width: popup_w, height: popup_h };
+            frame.render_widget(Clear, popup);
+            frame.render_widget(
+                Paragraph::new(Span::styled(" ⏳ 加载成员中…", Style::default().fg(theme.dim)))
+                    .block(Block::default().borders(Borders::ALL)
+                        .border_style(Style::default().fg(theme.border))
+                        .style(Style::default().bg(theme.bg))),
+                popup,
+            );
+        }
+        // 有成员但过滤无结果：不显示弹窗
+        return;
     }
-    let count = app.mention_filtered.len().max(1);
-    let popup_h = (count as u16 + 2).min(8);
-    let popup_w = 24u16;
 
-    // 弹窗贴近输入框上方
+    let count = app.mention_filtered.len();
+    // 最多显示 8 条，弹窗宽度自适应成员名字长度
+    let max_show = count.min(8);
+    let max_name_len = app.mention_filtered.iter()
+        .filter_map(|&i| app.group_members.get(i))
+        .map(|(_, name)| name.chars().count())
+        .max()
+        .unwrap_or(8);
+    let popup_w = (max_name_len as u16 + 6).max(20).min(area.width.saturating_sub(4));
+    let popup_h = max_show as u16 + 2;
+
+    // 贴近输入框左上方
     let x = area.x + 2;
     let y = area.y + area.height.saturating_sub(popup_h + 3);
-    let popup = Rect {
-        x,
-        y,
-        width: popup_w.min(area.width.saturating_sub(4)),
-        height: popup_h,
-    };
+    let popup = Rect { x, y, width: popup_w, height: popup_h };
 
     let filter = app.mention_filter();
     let title = if filter.is_empty() {
-        " @ 成员 ".to_string()
+        format!(" @ 群成员 ({}) ", count)
     } else {
-        format!(" @ {} ", filter)
+        format!(" @ {} ({}) ", filter, count)
     };
 
     let items: Vec<ListItem> = app
         .mention_filtered
         .iter()
+        .take(max_show)
         .filter_map(|&i| app.group_members.get(i))
         .map(|(_, name)| ListItem::new(Line::from(Span::raw(format!("  {}", name)))))
         .collect();
@@ -365,11 +442,7 @@ fn render_mention_picker(frame: &mut Frame, area: Rect, app: &App, theme: &Theme
                 .border_style(Style::default().fg(theme.title))
                 .style(Style::default().bg(theme.bg)),
         )
-        .highlight_style(
-            Style::default()
-                .bg(theme.selected_bg)
-                .add_modifier(Modifier::BOLD),
-        )
+        .highlight_style(Style::default().bg(theme.selected_bg).add_modifier(Modifier::BOLD))
         .highlight_symbol("▸ ");
 
     let mut state = ListState::default();
@@ -377,6 +450,21 @@ fn render_mention_picker(frame: &mut Frame, area: Rect, app: &App, theme: &Theme
 
     frame.render_widget(Clear, popup);
     frame.render_stateful_widget(list, popup, &mut state);
+
+    // 若有更多未显示的结果，在弹窗底部边框外显示提示
+    if count > max_show {
+        let hint_y = y + popup_h;
+        if hint_y < area.y + area.height {
+            let hint_area = Rect { x, y: hint_y, width: popup_w, height: 1 };
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    format!(" … 还有 {} 人，继续输入筛选", count - max_show),
+                    Style::default().fg(theme.dim).add_modifier(Modifier::ITALIC),
+                )),
+                hint_area,
+            );
+        }
+    }
 }
 
 /// 将文本按高亮词分割为 Span 列表
@@ -438,31 +526,71 @@ fn highlight_spans(text: &str, query: &str, normal: Style, highlight: Style) -> 
 fn build_message_lines<'a>(
     messages: &[Message],
     selected_message: Option<usize>,
+    unread_marker: Option<usize>,
+    multi_selected: &std::collections::HashSet<usize>,
+    multi_select_mode: bool,
     theme: &Theme,
     width: u16,
     highlight_query: &str,
-) -> Vec<Line<'a>> {
+) -> (Vec<Line<'a>>, Vec<usize>) {
+    // 同天内超过此秒数则插入时间分割线（5 分钟）
+    const TIME_GAP_SECS: i64 = 5 * 60;
+
     let mut lines = Vec::new();
+    // 每条消息在 lines 里的起始行号（在插入该消息的第一行前记录）
+    let mut start_lines: Vec<usize> = Vec::with_capacity(messages.len());
     let w = width as usize;
     let mut last_date = String::new();
+    let mut last_ts: i64 = 0;
 
     for (idx, msg) in messages.iter().enumerate() {
         let is_selected = selected_message == Some(idx);
+        let is_multi_checked = multi_selected.contains(&idx);
 
-        // 日期分割线
-        let date_label = format_date_label(&msg.created_at);
-        if !date_label.is_empty() && date_label != last_date {
-            last_date = date_label.clone();
-            let sep_text = format!("── {} ──", date_label);
-            let pad_total = w.saturating_sub(sep_text.len());
+        // 未读分割线（在该消息之前插入）
+        if unread_marker == Some(idx) {
+            let label = "─── 以下为未读消息 ───";
+            let pad_total = w.saturating_sub(label.len());
             let pad_left = pad_total / 2;
             let pad_right = pad_total - pad_left;
-            let full = format!("{}{}{}", " ".repeat(pad_left), sep_text, " ".repeat(pad_right));
+            let full = format!("{}{}{}", " ".repeat(pad_left), label, " ".repeat(pad_right));
             lines.push(Line::from(Span::styled(
                 full,
-                Style::default().fg(Color::DarkGray).add_modifier(Modifier::ITALIC),
+                Style::default()
+                    .fg(Color::Rgb(243, 139, 168))
+                    .add_modifier(Modifier::BOLD),
             )));
         }
+
+        let cur_ts = parse_timestamp_secs(&msg.created_at);
+        let date_label = format_date_label(&msg.created_at);
+        let date_changed = !date_label.is_empty() && date_label != last_date;
+        let time_gap = cur_ts > 0 && last_ts > 0 && (cur_ts - last_ts) >= TIME_GAP_SECS;
+
+        if date_changed {
+            // 跨天：显示日期标签（今天 / 昨天 / M月D日 / YYYY-MM-DD）
+            last_date = date_label.clone();
+            let time_str = format_time(&msg.created_at);
+            let label = if time_str.is_empty() {
+                date_label.clone()
+            } else {
+                format!("{} {}", date_label, time_str)
+            };
+            push_time_separator(&mut lines, &label, w, false);
+        } else if time_gap {
+            // 同天内超过 5 分钟：只显示 HH:MM
+            let time_str = format_time(&msg.created_at);
+            if !time_str.is_empty() {
+                push_time_separator(&mut lines, &time_str, w, true);
+            }
+        }
+
+        if cur_ts > 0 {
+            last_ts = cur_ts;
+        }
+
+        // 记录该消息在 lines 中的起始行号
+        start_lines.push(lines.len());
 
         // 系统消息/拍一拍：居中单行展示
         if matches!(msg.msg_type.as_str(), "system" | "tickle") {
@@ -497,8 +625,6 @@ fn build_message_lines<'a>(
         };
 
         let name_w = UnicodeWidthStr::width(name.as_str());
-        let time_w = time.len() + status_icon.len();
-        let pad = w.saturating_sub(name_w + time_w + 2);
 
         let name_color = if msg.is_from_self {
             theme.title
@@ -511,52 +637,91 @@ fn build_message_lines<'a>(
             _ => theme.dim,
         };
 
-        let header_bg = if is_selected { theme.selected_bg } else { theme.bg };
+        let header_bg = if is_multi_checked {
+            Color::Rgb(45, 55, 72) // 多选已勾选：深蓝灰
+        } else if is_selected {
+            theme.selected_bg
+        } else {
+            theme.bg
+        };
         let content_bg = header_bg;
+        let bg_style = Style::default().bg(header_bg);
 
-        lines.push(Line::from(vec![
-            Span::styled(
-                if is_selected { "▶ " } else { "  " },
-                Style::default().fg(theme.title),
-            ),
-            Span::styled(
-                name,
-                Style::default()
-                    .fg(name_color)
-                    .bg(header_bg)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" ".repeat(pad.saturating_sub(2)), Style::default().bg(header_bg)),
+        // 把 spans 组成的行填满 w 列后 push，确保背景色覆盖整行
+        let mut push_full = |lines: &mut Vec<Line<'a>>, mut spans: Vec<Span<'a>>, used_w: usize| {
+            let fill = w.saturating_sub(used_w);
+            if fill > 0 {
+                spans.push(Span::styled(" ".repeat(fill), bg_style));
+            }
+            lines.push(Line::from(spans).style(bg_style));
+        };
+
+        // 指示符：多选模式下显示勾选框，否则显示选中箭头
+        let indicator = if multi_select_mode {
+            if is_multi_checked { "☑ " } else { "☐ " }
+        } else if is_selected {
+            "▶ "
+        } else {
+            "  "
+        };
+        let indicator_color = if is_multi_checked {
+            Color::Rgb(137, 220, 235)
+        } else {
+            theme.title
+        };
+
+        // 标题行：指示符(2) + 名字 + 填充 + 时间 + 状态，实际宽度精确计算
+        let actual_time_w = UnicodeWidthStr::width(time.as_str()) + status_icon.len();
+        let actual_pad = w.saturating_sub(2 + name_w + actual_time_w);
+        let header_used = 2 + name_w + actual_pad + actual_time_w;
+        push_full(&mut lines, vec![
+            Span::styled(indicator, Style::default().fg(indicator_color).bg(header_bg)),
+            Span::styled(name, Style::default().fg(name_color).bg(header_bg).add_modifier(Modifier::BOLD)),
+            Span::styled(" ".repeat(actual_pad), bg_style),
             Span::styled(time, Style::default().fg(theme.timestamp).bg(header_bg)),
             Span::styled(status_icon.to_string(), Style::default().fg(status_color).bg(header_bg)),
-        ]));
+        ], header_used);
+
+        // 引用块
+        if msg.reply_to_id > 0 {
+            let quote_sender = if msg.reply_to_sender.is_empty() {
+                "引用消息".to_string()
+            } else {
+                msg.reply_to_sender.clone()
+            };
+            let quote_content = if msg.reply_to_content.is_empty() {
+                "[已撤回或无法加载]".to_string()
+            } else {
+                let s: String = msg.reply_to_content.lines().next().unwrap_or("").chars().take(40).collect();
+                if msg.reply_to_content.chars().count() > 40 { format!("{}…", s) } else { s }
+            };
+            let quote_bg = if is_selected || is_multi_checked { header_bg } else { Color::Rgb(49, 50, 68) };
+            let prefix_str = "  ┃ ";
+            let sender_str = format!("{}: ", quote_sender);
+            let prefix_w = UnicodeWidthStr::width(prefix_str);
+            let sender_w = UnicodeWidthStr::width(sender_str.as_str());
+            let quote_w = UnicodeWidthStr::width(quote_content.as_str());
+            push_full(&mut lines, vec![
+                Span::styled(prefix_str, Style::default().fg(Color::Rgb(137, 180, 250)).bg(quote_bg)),
+                Span::styled(sender_str, Style::default().fg(Color::Rgb(137, 180, 250)).bg(quote_bg).add_modifier(Modifier::BOLD)),
+                Span::styled(quote_content, Style::default().fg(Color::Rgb(166, 173, 200)).bg(quote_bg).add_modifier(Modifier::ITALIC)),
+            ], prefix_w + sender_w + quote_w);
+        }
 
         if msg.is_revoked {
-            lines.push(Line::from(Span::styled(
-                "  [消息已撤回]".to_string(),
-                Style::default()
-                    .fg(theme.dim)
-                    .bg(content_bg)
-                    .add_modifier(Modifier::ITALIC),
-            )));
-            // 防撤回：显示原始内容
+            let revoke_str = "  [消息已撤回]";
+            let revoke_w = UnicodeWidthStr::width(revoke_str);
+            push_full(&mut lines, vec![
+                Span::styled(revoke_str.to_string(), Style::default().fg(theme.dim).bg(content_bg).add_modifier(Modifier::ITALIC)),
+            ], revoke_w);
             if !msg.original_content.is_empty() {
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        "  [防撤回] ",
-                        Style::default()
-                            .fg(Color::Rgb(250, 179, 135))
-                            .bg(content_bg)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        msg.original_content.clone(),
-                        Style::default()
-                            .fg(theme.dim)
-                            .bg(content_bg)
-                            .add_modifier(Modifier::ITALIC),
-                    ),
-                ]));
+                let label = "  [防撤回] ";
+                let label_w = UnicodeWidthStr::width(label);
+                let content_w = UnicodeWidthStr::width(msg.original_content.as_str());
+                push_full(&mut lines, vec![
+                    Span::styled(label.to_string(), Style::default().fg(Color::Rgb(250, 179, 135)).bg(content_bg).add_modifier(Modifier::BOLD)),
+                    Span::styled(msg.original_content.clone(), Style::default().fg(theme.dim).bg(content_bg).add_modifier(Modifier::ITALIC)),
+                ], label_w + content_w);
             }
         } else if msg.content.is_empty() {
             let type_hint = match msg.msg_type.as_str() {
@@ -567,10 +732,10 @@ fn build_message_lines<'a>(
                 "sticker" => "  [表情]",
                 _ => "  [消息]",
             };
-            lines.push(Line::from(Span::styled(
-                type_hint.to_string(),
-                Style::default().fg(theme.dim).bg(content_bg),
-            )));
+            let hint_w = UnicodeWidthStr::width(type_hint);
+            push_full(&mut lines, vec![
+                Span::styled(type_hint.to_string(), Style::default().fg(theme.dim).bg(content_bg)),
+            ], hint_w);
         } else {
             let content_style = Style::default().fg(theme.fg).bg(content_bg);
             let highlight_style = Style::default()
@@ -578,14 +743,40 @@ fn build_message_lines<'a>(
                 .bg(Color::Rgb(249, 226, 175))
                 .add_modifier(Modifier::BOLD);
             for text_line in msg.content.lines() {
-                let mut spans = vec![Span::styled("  ".to_string(), content_style)];
-                spans.extend(highlight_spans(text_line, highlight_query, content_style, highlight_style));
-                lines.push(Line::from(spans));
+                let indent = Span::styled("  ", content_style);
+                let mut spans = vec![indent];
+                let hl_spans = highlight_spans(text_line, highlight_query, content_style, highlight_style);
+                let used = 2 + hl_spans.iter().map(|s| UnicodeWidthStr::width(s.content.as_ref())).sum::<usize>();
+                spans.extend(hl_spans);
+                push_full(&mut lines, spans, used);
             }
         }
 
-        lines.push(Line::from(""));
+        // 空行分隔（用背景色填满）
+        push_full(&mut lines, vec![], 0);
     }
 
-    lines
+    (lines, start_lines)
+}
+
+/// 插入时间/日期分割线，居中显示
+/// `subtle = true` 时用更淡的样式（同天内时间戳），否则用稍亮的样式（跨天日期）
+fn push_time_separator<'a>(lines: &mut Vec<Line<'a>>, label: &str, w: usize, subtle: bool) {
+    // 样式：日期用白色，时间戳用更暗的灰
+    let style = if subtle {
+        Style::default().fg(Color::Rgb(88, 91, 112))
+    } else {
+        Style::default().fg(Color::Rgb(147, 153, 178)).add_modifier(Modifier::BOLD)
+    };
+
+    // 两侧用细线延伸，中间放标签，整体居中
+    let inner = format!("  {}  ", label);
+    let inner_w = inner.chars().count();
+    let line_w = w.saturating_sub(inner_w) / 2;
+    let line_char = if subtle { "┄" } else { "─" };
+    let left_line: String = line_char.repeat(line_w);
+    let right_line: String = line_char.repeat(w.saturating_sub(inner_w + line_w));
+    let full = format!("{}{}{}", left_line, inner, right_line);
+
+    lines.push(Line::from(Span::styled(full, style)));
 }

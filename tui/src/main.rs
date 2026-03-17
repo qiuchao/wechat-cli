@@ -1,4 +1,5 @@
 mod app;
+mod clipboard;
 mod config;
 mod connection;
 mod event;
@@ -8,15 +9,19 @@ mod ui;
 use app::{
     App, AutoReplyRule, Contact, ContactFocus, Conversation, ConvInfo, FocusPane, FriendRequest,
     GroupMember, InputMode, MentionState, Message, MessageAction, SendStatus, ViewMode,
-    is_in_dnd,
+    is_in_dnd, MSG_SCROLL_BOTTOM,
 };
 use std::fs;
-use config::TuiConfig;
+use config::{TuiConfig, TuiState};
 use connection::DaemonConnection;
 use event::AppEvent;
 use theme::{Theme, ThemeKind};
 
 use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    KeyboardEnhancementFlags, PushKeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    EnableBracketedPaste, DisableBracketedPaste,
+};
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
@@ -47,29 +52,56 @@ fn setup_panic_hook() {
 
 fn restore_terminal() {
     let _ = disable_raw_mode();
+    let _ = crossterm::execute!(io::stdout(), DisableBracketedPaste);
+    let _ = crossterm::execute!(io::stdout(), PopKeyboardEnhancementFlags);
     let _ = crossterm::execute!(io::stdout(), LeaveAlternateScreen);
 }
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     enable_raw_mode()?;
     crossterm::execute!(io::stdout(), EnterAlternateScreen)?;
+    // 启用 Bracketed Paste，使粘贴内容作为整体处理而不是逐字符按键
+    let _ = crossterm::execute!(io::stdout(), EnableBracketedPaste);
+    // 启用增强键盘协议，使终端正确上报 Shift+Enter、Ctrl+Enter 等组合键
+    let _ = crossterm::execute!(
+        io::stdout(),
+        PushKeyboardEnhancementFlags(
+            KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+            | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
+        )
+    );
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
 
     let config = TuiConfig::default();
-    let mut theme = Theme::dark();
+    // 读取上次保存的主题
+    let tui_state = TuiState::load();
+    let mut theme = if let Some(kind) = ThemeKind::from_str(&tui_state.theme) {
+        Theme::from_kind(&kind)
+    } else {
+        Theme::dark()
+    };
     let mut app = App::new();
+    app.input_max_lines = config.input_max_lines;
 
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<AppEvent>();
 
     let key_tx = event_tx.clone();
     std::thread::spawn(move || loop {
         if crossterm::event::poll(std::time::Duration::from_millis(50)).unwrap_or(false) {
-            if let Ok(crossterm::event::Event::Key(key)) = crossterm::event::read() {
-                if key_tx.send(AppEvent::Key(key)).is_err() {
-                    break;
+            match crossterm::event::read() {
+                Ok(crossterm::event::Event::Key(key)) => {
+                    if key_tx.send(AppEvent::Key(key)).is_err() {
+                        break;
+                    }
                 }
+                Ok(crossterm::event::Event::Paste(text)) => {
+                    if key_tx.send(AppEvent::Paste(text)).is_err() {
+                        break;
+                    }
+                }
+                _ => {}
             }
         }
     });
@@ -123,6 +155,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             Err(e) => {
                 app.connected = false;
+                app.reconnect_attempts = 1;
                 app.status_message = format!("连接失败: {}", e);
                 None
             }
@@ -199,6 +232,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     loop {
+        // 每帧绘制前更新消息布局（视口高度、行高估算），供滚动逻辑使用
+        {
+            let term_size = terminal.size()?;
+            let reply_h: u16 = if app.reply_to.is_some() { 2 } else { 0 };
+            let content_lines = app.input_line_count().max(1);
+            let visible_input = content_lines.min(app.input_max_lines) as u16;
+            let input_h = visible_input + 2 + reply_h;
+            app.update_msg_layout(term_size.height, input_h);
+        }
         terminal.draw(|f| ui::render(f, &app, &theme))?;
 
         let Some(event) = event_rx.recv().await else {
@@ -220,13 +262,36 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     handle_key(&mut app, key.code, key.modifiers, conn.as_ref()).await;
                 }
             }
+            AppEvent::Paste(text) => {
+                // Bracketed Paste：整体插入，保留换行
+                // 无论当前焦点，只要在 Chat 视图就插入（方便直接粘贴开始输入）
+                if matches!(app.view_mode, ViewMode::Chat) {
+                    if app.input_mode != InputMode::Editing {
+                        app.input_mode = InputMode::Editing;
+                        app.focus_pane = FocusPane::InputBox;
+                    }
+                    app.insert_str(&text);
+                }
+            }
             AppEvent::DaemonEvent(method, params) => {
                 handle_daemon_event(&mut app, &method, params);
             }
             AppEvent::ReconnectTick => {
-                if !app.connected && app.reconnect_attempts > 0 {
+                if !app.connected {
                     if let Some(new_conn) = try_reconnect(&mut app, &config, &event_tx).await {
                         conn = Some(new_conn);
+                        // 重连成功后重新加载账号信息和会话列表
+                        if let Some(ref c) = conn {
+                            if let Ok(result) = c.send_request("account.list", json!({})).await {
+                                if let Some(accounts) = result.get("accounts").and_then(|v| v.as_array()) {
+                                    if let Some(acc) = accounts.first() {
+                                        app.account_id = acc.get("id").and_then(|v| v.as_str()).map(String::from);
+                                        app.account_status = acc.get("status").and_then(|v| v.as_str()).unwrap_or("unknown").to_string();
+                                        app.need_load_conversations = true;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -235,6 +300,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(ref name) = app.pending_theme.take() {
                     if let Some(kind) = ThemeKind::from_str(name) {
                         theme = Theme::from_kind(&kind);
+                        // 持久化保存主题名
+                        TuiState { theme: kind.name().to_lowercase() }.save();
                     }
                 }
                 if app.need_load_conversations {
@@ -351,16 +418,44 @@ async fn handle_key(
             handle_key_forward(app, code, conn).await;
             return;
         }
+        ViewMode::AutoReply => {
+            handle_key_auto_reply(app, code, modifiers, conn).await;
+            return;
+        }
+        _ => {}
+    }
+
+    // F2/F3 全局响应（任意界面都可互相切换，必须在 Contacts/FriendRequests 分发之前）
+    match code {
+        KeyCode::F(2) => {
+            if app.view_mode == ViewMode::Contacts {
+                app.close_contacts();
+            } else {
+                save_current_draft(app, conn).await;
+                app.open_contacts();
+            }
+            return;
+        }
+        KeyCode::F(3) => {
+            if app.view_mode == ViewMode::FriendRequests {
+                app.close_friend_requests();
+            } else {
+                load_friend_requests(app, conn).await;
+                app.open_friend_requests();
+            }
+            return;
+        }
+        _ => {}
+    }
+
+    // Contacts / FriendRequests 其他按键
+    match &app.view_mode.clone() {
         ViewMode::Contacts => {
             handle_key_contacts(app, code, modifiers, conn).await;
             return;
         }
         ViewMode::FriendRequests => {
             handle_key_friend_requests(app, code, conn).await;
-            return;
-        }
-        ViewMode::AutoReply => {
-            handle_key_auto_reply(app, code, modifiers, conn).await;
             return;
         }
         _ => {}
@@ -387,15 +482,19 @@ async fn handle_key(
         return;
     }
 
-    // Tab / Shift+Tab 切换面板
-    if app.view_mode == ViewMode::Chat && app.input_mode == InputMode::Normal {
-        if code == KeyCode::Tab {
-            app.cycle_focus_forward();
-            return;
-        }
-        if code == KeyCode::BackTab {
-            app.cycle_focus_backward();
-            return;
+    // Tab / Shift+Tab 三区块焦点切换（在 Normal 或 Editing+InputBox 时均响应）
+    if app.view_mode == ViewMode::Chat || app.view_mode == ViewMode::Conversations {
+        let allow_tab = app.input_mode == InputMode::Normal
+            || app.focus_pane == FocusPane::InputBox;
+        if allow_tab {
+            if code == KeyCode::Tab {
+                app.cycle_focus_forward();
+                return;
+            }
+            if code == KeyCode::BackTab {
+                app.cycle_focus_backward();
+                return;
+            }
         }
     }
 
@@ -403,7 +502,7 @@ async fn handle_key(
         // ── 会话列表 ──────────────────────────────────────────────────────────
         (ViewMode::Conversations, InputMode::Normal, _)
         | (ViewMode::Chat, InputMode::Normal, FocusPane::ConversationList) => {
-            handle_key_conv_list(app, code, conn).await;
+            handle_key_conv_list(app, code, modifiers, conn).await;
         }
 
         // ── 消息列表（无菜单）────────────────────────────────────────────────
@@ -418,8 +517,9 @@ async fn handle_key(
             handle_key_menu(app, code, conn).await;
         }
 
-        // ── 输入模式 ──────────────────────────────────────────────────────────
-        (ViewMode::Chat, InputMode::Editing, _) => {
+        // ── 输入框焦点 ──────────────────────────────────────────────────────
+        (ViewMode::Chat, InputMode::Editing, FocusPane::InputBox)
+        | (ViewMode::Chat, InputMode::Editing, _) => {
             handle_key_editing(app, code, modifiers, conn).await;
         }
 
@@ -430,6 +530,7 @@ async fn handle_key(
 async fn handle_key_conv_list(
     app: &mut App,
     code: KeyCode,
+    modifiers: KeyModifiers,
     conn: Option<&DaemonConnection>,
 ) {
     match code {
@@ -439,8 +540,15 @@ async fn handle_key_conv_list(
         KeyCode::Esc if app.view_mode == ViewMode::Chat => app.close_chat(),
         KeyCode::Char('j') | KeyCode::Down => app.move_conversation_down(),
         KeyCode::Char('k') | KeyCode::Up => app.move_conversation_up(),
+        KeyCode::PageDown => app.move_conversation_page_down(10),
+        KeyCode::PageUp => app.move_conversation_page_up(10),
         KeyCode::Char('?') => app.show_help = true,
         KeyCode::Char('/') => {
+            // 会话列表的 / 也进入命令模式，与聊天界面一致
+            app.start_command();
+        }
+        // Ctrl+F：打开全局搜索框
+        KeyCode::Char('f') if modifiers.contains(KeyModifiers::CONTROL) => {
             app.open_search(false);
         }
         KeyCode::F(2) => app.open_contacts(),
@@ -615,7 +723,7 @@ async fn open_contact_chat(app: &mut App, conn: Option<&DaemonConnection>) {
 async fn handle_key_msg_list(
     app: &mut App,
     code: KeyCode,
-    _modifiers: KeyModifiers,
+    modifiers: KeyModifiers,
     conn: Option<&DaemonConnection>,
 ) {
     // 群成员列表弹窗激活时，先拦截
@@ -640,9 +748,22 @@ async fn handle_key_msg_list(
     }
 
     match code {
-        KeyCode::Esc | KeyCode::Char('q') => {
-            if app.selected_message.is_some() {
+        KeyCode::Esc => {
+            if app.multi_select_mode {
+                app.cancel_multi_select();
+            } else if app.selected_message.is_some() {
+                // 取消消息选中，退回到会话列表焦点
                 app.deselect_message();
+                app.focus_pane = FocusPane::ConversationList;
+            } else {
+                // 无选中：直接回会话列表焦点
+                app.focus_pane = FocusPane::ConversationList;
+            }
+        }
+        KeyCode::Char('q') => {
+            // q 键保留原来的关闭聊天行为
+            if app.multi_select_mode {
+                app.cancel_multi_select();
             } else {
                 save_current_draft(app, conn).await;
                 app.close_chat();
@@ -650,8 +771,12 @@ async fn handle_key_msg_list(
         }
         KeyCode::Char('i') | KeyCode::Enter if app.selected_message.is_none() => {
             app.input_mode = InputMode::Editing;
+            app.focus_pane = FocusPane::InputBox;
         }
         KeyCode::Char('/') if app.selected_message.is_none() => {
+            app.start_command();
+        }
+        KeyCode::Char('f') if modifiers.contains(KeyModifiers::CONTROL) => {
             app.open_search(app.current_conversation_id.is_some());
         }
         KeyCode::Char('k') | KeyCode::Up => {
@@ -663,13 +788,28 @@ async fn handle_key_msg_list(
         KeyCode::Char('j') | KeyCode::Down => app.move_message_down(),
         KeyCode::PageUp => {
             app.scroll_messages_up();
-            // 滚到顶时触发加载更多
-            if app.message_scroll > 0 && !app.loading_more && app.has_more_messages {
+            // 滚到顶（scroll == 0）时触发加载更多
+            if app.message_scroll == 0 && !app.loading_more && app.has_more_messages {
                 load_more_messages(app, conn).await;
             }
         }
         KeyCode::PageDown => app.scroll_messages_down(),
-        KeyCode::Enter if app.selected_message.is_some() => app.open_message_menu(),
+        // Enter：多选模式下启动批量转发，普通模式下打开菜单
+        KeyCode::Enter if app.selected_message.is_some() => {
+            if app.multi_select_mode {
+                app.start_multi_forward();
+            } else {
+                app.open_message_menu();
+            }
+        }
+        // 空格：切换当前消息的多选状态
+        KeyCode::Char(' ') if app.selected_message.is_some() => {
+            app.toggle_multi_select();
+        }
+        // f：在多选模式下快速启动批量转发
+        KeyCode::Char('f') if app.multi_select_mode => {
+            app.start_multi_forward();
+        }
         // n/N：搜索高亮后在消息间跳转
         KeyCode::Char('n') if !app.highlight_query.is_empty() => {
             search_next_in_messages(app, true);
@@ -681,6 +821,8 @@ async fn handle_key_msg_list(
         KeyCode::Char('G') => load_group_members_full(app, conn).await,
         // I：显示会话统计信息
         KeyCode::Char('I') => load_conv_info(app, conn).await,
+        // y：直接复制当前选中消息文本
+        KeyCode::Char('y') if app.selected_message.is_some() => copy_message_text(app),
         // o：打开媒体文件（图片/文件/视频）
         KeyCode::Char('o') => open_media(app),
         // p：播放语音
@@ -754,10 +896,21 @@ async fn handle_key_editing(
 
     match code {
         KeyCode::Esc => {
+            // 输入框按 Esc：退出编辑，直接回到会话列表焦点
             app.input_mode = InputMode::Normal;
+            app.focus_pane = FocusPane::ConversationList;
             app.cancel_reply();
         }
-        KeyCode::Enter if modifiers.contains(KeyModifiers::SHIFT) => {
+        // Shift+Enter / Alt+Enter / Ctrl+Enter 均作为换行
+        KeyCode::Enter
+            if modifiers.contains(KeyModifiers::SHIFT)
+                || modifiers.contains(KeyModifiers::ALT)
+                || modifiers.contains(KeyModifiers::CONTROL) =>
+        {
+            app.insert_newline();
+        }
+        // Ctrl+N：换行（SSH 双跳等不支持 Shift+Enter 的环境下的可靠换行键）
+        KeyCode::Char('n') if modifiers.contains(KeyModifiers::CONTROL) => {
             app.insert_newline();
         }
         KeyCode::Enter => {
@@ -782,6 +935,8 @@ async fn handle_key_editing(
         KeyCode::Delete => app.delete_char_forward(),
         KeyCode::Left => app.move_cursor_left(),
         KeyCode::Right => app.move_cursor_right(),
+        KeyCode::Up => app.move_input_row_up(),
+        KeyCode::Down => app.move_input_row_down(),
         KeyCode::Home => app.cursor_home(),
         KeyCode::End => app.cursor_end(),
         KeyCode::Char('u') if modifiers.contains(KeyModifiers::CONTROL) => {
@@ -790,6 +945,10 @@ async fn handle_key_editing(
         // @ 触发群成员选择器（仅群聊）
         KeyCode::Char('@') if app.is_group_chat() => {
             app.insert_char('@');
+            if app.group_members.is_empty() {
+                // 成员列表还没加载，先加载再打开
+                load_group_members(app, conn).await;
+            }
             app.open_mention();
         }
         KeyCode::Char(c) => app.insert_char(c),
@@ -811,7 +970,38 @@ async fn handle_key_command(
                 app.command_pop();
             }
         }
+        // Tab / 向下箭：在建议列表中向下移动
+        KeyCode::Tab | KeyCode::Down => {
+            app.command_suggestion_down();
+        }
+        // Shift+Tab / 向上箭：在建议列表中向上移动
+        KeyCode::BackTab | KeyCode::Up => {
+            app.command_suggestion_up();
+        }
         KeyCode::Enter => {
+            // 如果有选中的建议且命令输入只有一个词（还没输参数），先补全命令名
+            if app.command_suggestion_idx.is_some() {
+                let suggestions = app.command_suggestions();
+                let idx = app.command_suggestion_idx.unwrap();
+                if idx < suggestions.len() {
+                    let (name, hint, _) = suggestions[idx];
+                    if hint.is_empty() {
+                        // 无参数命令：直接执行
+                        let cmd = name.to_string();
+                        app.cancel_command();
+                        execute_command(app, &cmd, conn).await;
+                        return;
+                    } else {
+                        // 有参数命令：补全命令名，等用户继续输参数
+                        app.apply_command_suggestion();
+                        // 补全后在命令名后加空格
+                        if !app.command_input.ends_with(' ') {
+                            app.command_input.push(' ');
+                        }
+                        return;
+                    }
+                }
+            }
             let cmd = app.get_command();
             app.cancel_command();
             execute_command(app, &cmd, conn).await;
@@ -1073,8 +1263,28 @@ async fn execute_command(
             app.contact_filter.clear();
             load_contacts_filtered(app, conn).await;
         }
+        // /search <词>：全局搜索
+        "search" | "s" | "find" => {
+            app.open_search(false);
+            if !arg.is_empty() {
+                for c in arg.chars() {
+                    app.search_query.push(c);
+                }
+                do_search(app, conn).await;
+            }
+        }
         _ => {
-            app.status_message = format!("未知命令: /{}", name);
+            // 未知命令：把整个输入当搜索词进行全局搜索
+            let query = if arg.is_empty() {
+                name.to_string()
+            } else {
+                format!("{} {}", name, arg)
+            };
+            app.open_search(false);
+            for c in query.chars() {
+                app.search_query.push(c);
+            }
+            do_search(app, conn).await;
         }
     }
 }
@@ -1132,10 +1342,13 @@ async fn do_send_file(
                 is_revoked: false,
                 original_content: String::new(),
                 created_at: now,
+                reply_to_id: 0,
+                reply_to_content: String::new(),
+                reply_to_sender: String::new(),
                 send_status: Some(SendStatus::Sent),
             };
             app.messages.push(placeholder);
-            app.message_scroll = 0;
+            app.message_scroll = MSG_SCROLL_BOTTOM;
             app.status_message = format!("已发送: {}", filename);
         }
         Err(e) => {
@@ -1226,10 +1439,21 @@ async fn execute_menu_action(app: &mut App, conn: Option<&DaemonConnection>) {
     let action = items.get(selection).copied().unwrap_or("");
 
     match action {
+        "复制文本" => copy_message_text(app),
         "引用回复" => app.start_reply(),
         "转发消息" => app.start_forward(),
         "撤回消息" => revoke_message(app, conn).await,
         _ => {}
+    }
+}
+
+fn copy_message_text(app: &mut App) {
+    if let Some(idx) = app.selected_message {
+        if let Some(msg) = app.messages.get(idx) {
+            let text = msg.content.clone();
+            app.close_menu();
+            crate::clipboard::write_to_clipboard(&text);
+        }
     }
 }
 
@@ -1241,6 +1465,7 @@ async fn do_search(app: &mut App, conn: Option<&DaemonConnection>) {
     };
     if app.search_query.is_empty() {
         app.search_results.clear();
+        app.search_conv_results.clear();
         return;
     }
 
@@ -1250,6 +1475,54 @@ async fn do_search(app: &mut App, conn: Option<&DaemonConnection>) {
         _ => "",
     };
 
+    // ── 联系人/会话名称搜索（本地过滤，全局搜索时有效）──────────────────────────
+    if !app.search_in_conversation {
+        let q = app.search_query.to_lowercase();
+
+        // 先搜会话列表
+        let mut conv_results: Vec<Conversation> = app
+            .conversations
+            .iter()
+            .filter(|conv| conv.display_name.to_lowercase().contains(&q))
+            .cloned()
+            .collect();
+
+        // 再搜联系人，把没有对应会话的联系人也加进来
+        let existing_ids: std::collections::HashSet<String> =
+            conv_results.iter().map(|c| c.id.clone()).collect();
+        for contact in &app.contacts {
+            if existing_ids.contains(&contact.id) {
+                continue;
+            }
+            let name = if !contact.remark_name.is_empty() {
+                &contact.remark_name
+            } else {
+                &contact.nickname
+            };
+            if name.to_lowercase().contains(&q)
+                || contact.username.to_lowercase().contains(&q)
+            {
+                // 构造一个虚拟会话对象用于展示和跳转
+                conv_results.push(Conversation {
+                    id: contact.id.clone(),
+                    display_name: name.clone(),
+                    conv_type: "private".to_string(),
+                    last_message: String::new(),
+                    last_message_at: String::new(),
+                    unread_count: 0,
+                    is_pinned: false,
+                    is_muted: false,
+                    draft: String::new(),
+                });
+            }
+        }
+
+        app.search_conv_results = conv_results;
+    } else {
+        app.search_conv_results.clear();
+    }
+
+    // ── 消息全文搜索 ──────────────────────────────────────────────────────────────
     let mut params = if app.search_in_conversation {
         if let Some(ref cid) = app.current_conversation_id {
             json!({
@@ -1288,7 +1561,32 @@ async fn do_search(app: &mut App, conn: Option<&DaemonConnection>) {
 }
 
 async fn jump_to_search_result(app: &mut App, conn: Option<&DaemonConnection>) {
-    if let Some(msg) = app.search_results.get(app.search_selected).cloned() {
+    let n_conv = app.search_conv_results.len();
+    let idx = app.search_selected;
+
+    // 选中的是联系人/会话结果
+    if idx < n_conv {
+        let target_conv = app.search_conv_results[idx].clone();
+        let conv_id = target_conv.id.clone();
+        app.close_search();
+
+        // 如果会话列表里还没有这个联系人（刚加的好友），先插入虚拟会话
+        if !app.conversations.iter().any(|c| c.id == conv_id) {
+            app.conversations.push(target_conv);
+            app.sort_conversations();
+        }
+        if let Some(pos) = app.conversations.iter().position(|c| c.id == conv_id) {
+            app.selected_conversation = pos;
+        }
+        save_current_draft(app, conn).await;
+        app.open_conversation();
+        load_messages(app, conn).await;
+        mark_read(app, conn).await;
+        return;
+    }
+
+    // 选中的是消息结果（偏移掉联系人数量）
+    if let Some(msg) = app.search_results.get(idx - n_conv).cloned() {
         let cid = msg.conversation_id.clone();
         // 保存搜索词用于高亮
         app.highlight_query = app.search_query.clone();
@@ -1308,51 +1606,107 @@ async fn jump_to_search_result(app: &mut App, conn: Option<&DaemonConnection>) {
 // ─── 转发 ──────────────────────────────────────────────────────────────────────
 
 async fn do_forward(app: &mut App, conn: Option<&DaemonConnection>) {
-    let forward_msg = match app.forward_message.take() {
-        Some(m) => m,
-        None => return,
-    };
     let target_conv = match app.conversations.get(app.forward_selected) {
         Some(c) => c.id.clone(),
         None => return,
     };
+    let target_name = app.conversations
+        .get(app.forward_selected)
+        .map(|c| c.display_name.clone())
+        .unwrap_or_else(|| "目标会话".to_string());
 
     app.view_mode = ViewMode::Chat;
 
-    if forward_msg.content.is_empty() {
-        app.status_message = "无法转发该类型消息".to_string();
-        return;
-    }
-
-    let content = format!("[转发] {}", forward_msg.content);
     let (Some(c), Some(aid)) = (conn, app.account_id.as_deref()) else {
         app.status_message = "未连接".to_string();
         return;
     };
 
-    match c
-        .send_request(
-            "message.send_text",
-            json!({
-                "account_id": aid,
-                "conversation_id": target_conv,
-                "content": content,
-            }),
-        )
-        .await
-    {
-        Ok(_) => {
-            app.status_message = format!(
-                "已转发到 {}",
-                app.conversations
-                    .get(app.forward_selected)
-                    .map(|c| c.display_name.as_str())
-                    .unwrap_or("目标会话")
-            );
+    // 收集待转发的消息列表：批量优先，否则单条
+    let msgs: Vec<String> = if !app.forward_messages.is_empty() {
+        app.forward_messages
+            .drain(..)
+            .filter(|m| !m.content.is_empty())
+            .map(|m| format!("[转发] {}", m.content))
+            .collect()
+    } else if let Some(msg) = app.forward_message.take() {
+        if msg.content.is_empty() {
+            app.status_message = "无法转发该类型消息".to_string();
+            return;
         }
-        Err(e) => {
-            app.status_message = format!("转发失败: {}", e);
+        vec![format!("[转发] {}", msg.content)]
+    } else {
+        return;
+    };
+
+    if msgs.is_empty() {
+        app.status_message = "没有可转发的消息".to_string();
+        return;
+    }
+
+    let mut ok_count = 0usize;
+    let mut last_content = String::new();
+    let mut last_now = String::new();
+
+    for content in &msgs {
+        match c
+            .send_request(
+                "message.send_text",
+                json!({
+                    "account_id": aid,
+                    "conversation_id": target_conv,
+                    "content": content,
+                }),
+            )
+            .await
+        {
+            Ok(result) => {
+                let msg_id = result.get("message_id").and_then(|v| v.as_i64()).unwrap_or(0);
+                let now = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%:z").to_string();
+
+                if app.current_conversation_id.as_deref() == Some(target_conv.as_str()) {
+                    app.messages.push(Message {
+                        id: msg_id,
+                        conversation_id: target_conv.clone(),
+                        sender_id: "mock_self".to_string(),
+                        sender_name: "我".to_string(),
+                        msg_type: "text".to_string(),
+                        content: content.clone(),
+                        is_from_self: true,
+                        is_revoked: false,
+                        original_content: String::new(),
+                        created_at: now.clone(),
+                        reply_to_id: 0,
+                        reply_to_content: String::new(),
+                        reply_to_sender: String::new(),
+                        send_status: Some(SendStatus::Sent),
+                    });
+                    app.message_scroll = MSG_SCROLL_BOTTOM;
+                }
+
+                last_content = content.clone();
+                last_now = now;
+                ok_count += 1;
+            }
+            Err(e) => {
+                app.status_message = format!("转发失败: {}", e);
+                return;
+            }
         }
+    }
+
+    // 更新内存里目标会话的 last_message
+    if !last_content.is_empty() {
+        if let Some(conv) = app.conversations.iter_mut().find(|c| c.id == target_conv) {
+            conv.last_message = last_content;
+            conv.last_message_at = last_now;
+        }
+    }
+
+    if ok_count == 1 {
+        app.status_message = format!("已转发到 {}", target_name);
+    } else {
+        app.status_message = format!("已转发 {} 条消息到 {}", ok_count, target_name);
     }
 }
 
@@ -1397,7 +1751,7 @@ async fn mark_read(app: &mut App, conn: Option<&DaemonConnection>) {
         )
         .await;
 
-    // 本地更新未读数
+    // 本地更新未读数，并清除分割线（已读完）
     if let Some(conv) = app
         .conversations
         .iter_mut()
@@ -1405,6 +1759,8 @@ async fn mark_read(app: &mut App, conn: Option<&DaemonConnection>) {
     {
         conv.unread_count = 0;
     }
+    // 分割线保留显示，不立刻清除——用户需要看到哪些是新消息
+    // 切换会话时会自动重置
 }
 
 async fn revoke_message(app: &mut App, conn: Option<&DaemonConnection>) {
@@ -1465,10 +1821,29 @@ async fn load_messages(app: &mut App, conn: Option<&DaemonConnection>) {
     {
         Ok(result) => {
             if let Some(msgs) = result.get("messages") {
-                if let Ok(list) = serde_json::from_value::<Vec<Message>>(msgs.clone()) {
+                if let Ok(mut list) = serde_json::from_value::<Vec<Message>>(msgs.clone()) {
                     app.has_more_messages = list.len() as i64 >= PAGE_SIZE;
+                    // daemon 返回 ORDER BY id DESC，翻转为时间正序（旧→新）
+                    list.reverse();
+                    let total = list.len();
                     app.messages = list;
-                    app.message_scroll = 0;
+                    app.message_scroll = MSG_SCROLL_BOTTOM;
+
+                    // 计算未读分割线位置：消息列表末尾倒数 unread_count 条是未读的
+                    let uc = app.unread_marker_count as usize;
+                    if uc > 0 && uc < total {
+                        let marker_idx = total - uc;
+                        app.unread_marker_index = Some(marker_idx);
+                        // 选中未读分割线前最后一条已读消息（marker_idx - 1），
+                        // 再调用 ensure_selected_visible 让视口跳到未读分割线附近
+                        app.selected_message = if marker_idx > 0 { Some(marker_idx - 1) } else { Some(0) };
+                        // 更新行高估算后再算视口
+                        app.update_msg_layout(40, 6); // 临时估算，下一帧会被精确覆盖
+                        app.ensure_selected_visible();
+                        app.selected_message = None;
+                    } else {
+                        app.unread_marker_index = None;
+                    }
                 }
             }
         }
@@ -1552,10 +1927,14 @@ async fn load_more_messages(app: &mut App, conn: Option<&DaemonConnection>) {
                     let prev_count = app.messages.len();
                     older.extend(app.messages.drain(..));
                     app.messages = older;
-                    // 保持滚动位置：新消息插入顶部，选中索引偏移
+                    // 保持滚动位置：新消息插入顶部，选中索引和行滚动偏移
                     let added = app.messages.len() - prev_count;
                     if let Some(ref mut sel) = app.selected_message {
                         *sel += added;
+                    }
+                    // 行滚动偏移相应增加（每条消息估 3 行）
+                    if app.message_scroll < MSG_SCROLL_BOTTOM {
+                        app.message_scroll = app.message_scroll.saturating_add(added * 3);
                     }
                     app.status_message = if loaded == 0 {
                         "已加载全部历史消息".to_string()
@@ -1940,6 +2319,12 @@ async fn send_message(app: &mut App, conn: Option<&DaemonConnection>, content: &
         .to_string();
 
     // 先乐观地插入本地消息，状态为 Sending
+    let reply_to_id = app.reply_to.as_ref().map(|m| m.id).unwrap_or(0);
+    let reply_to_sender = app.reply_to.as_ref().map(|m| {
+        if m.is_from_self { "我".to_string() } else { m.sender_name.clone() }
+    }).unwrap_or_default();
+    let reply_to_content = app.reply_to.as_ref().map(|m| m.content.clone()).unwrap_or_default();
+
     let temp_id = -(app.messages.len() as i64 + 1);
     let temp_msg = Message {
         id: temp_id,
@@ -1952,10 +2337,13 @@ async fn send_message(app: &mut App, conn: Option<&DaemonConnection>, content: &
         is_revoked: false,
         original_content: String::new(),
         created_at: now.clone(),
+        reply_to_id,
+        reply_to_content,
+        reply_to_sender,
         send_status: Some(SendStatus::Sending),
     };
     app.messages.push(temp_msg);
-    app.message_scroll = 0;
+    app.message_scroll = MSG_SCROLL_BOTTOM;
     app.reply_to = None;
 
     match c
@@ -1965,6 +2353,7 @@ async fn send_message(app: &mut App, conn: Option<&DaemonConnection>, content: &
                 "account_id": aid,
                 "conversation_id": cid_owned,
                 "content": content_owned,
+                "reply_to_id": if reply_to_id != 0 { reply_to_id } else { 0_i64 },
             }),
         )
         .await
@@ -2115,6 +2504,25 @@ fn handle_daemon_event(app: &mut App, method: &str, params: serde_json::Value) {
                     let msg = format!("{} 请求加你为好友（F3 查看）", name);
                     send_desktop_notification("新好友请求", &msg);
                     app.status_message = msg;
+                }
+            }
+        }
+        "event.message_revoked" => {
+            let msg_id = params.get("message_id").and_then(|v| v.as_i64()).unwrap_or(0);
+            let conv_id = params.get("conversation_id").and_then(|v| v.as_str()).unwrap_or("");
+            if msg_id > 0 {
+                // 如果正在查看该会话，更新消息状态
+                let is_current = app.current_conversation_id.as_deref()
+                    .map(|id| id == conv_id)
+                    .unwrap_or(false);
+                if is_current {
+                    if let Some(msg) = app.messages.iter_mut().find(|m| m.id == msg_id) {
+                        if !msg.is_revoked {
+                            msg.original_content = msg.content.clone();
+                        }
+                        msg.is_revoked = true;
+                        msg.content = String::new();
+                    }
                 }
             }
         }

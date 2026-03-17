@@ -171,8 +171,18 @@ func (h *Handler) handleConversationList(req *Request) *Response {
 	}
 
 	rows, err := accDB.Query(
-		`SELECT id, display_name, type, COALESCE(last_message, ''), COALESCE(last_message_at, ''), unread_count, is_pinned, COALESCE(draft, ''), COALESCE(updated_at, '')
-		 FROM conversations ORDER BY is_pinned DESC, last_message_at DESC`,
+		`SELECT c.id,
+		        COALESCE(NULLIF(c.display_name,''), NULLIF(ct.remark_name,''), NULLIF(ct.nickname,''), c.id),
+		        c.type,
+		        COALESCE(c.last_message, ''),
+		        COALESCE(c.last_message_at, ''),
+		        c.unread_count,
+		        c.is_pinned,
+		        COALESCE(c.draft, ''),
+		        COALESCE(c.updated_at, '')
+		 FROM conversations c
+		 LEFT JOIN contacts ct ON ct.id = c.id
+		 ORDER BY c.is_pinned DESC, c.last_message_at DESC`,
 	)
 	if err != nil {
 		return NewErrorResponse(req.ID, -32000, "Query error: "+err.Error())
@@ -262,7 +272,7 @@ func (h *Handler) handleConversationMessages(req *Request) *Response {
 			logger.Error("Failed to scan message", "err", err)
 			continue
 		}
-		messages = append(messages, map[string]interface{}{
+		m := map[string]interface{}{
 			"id":               id,
 			"conversation_id":  conversationID,
 			"sender_id":        senderID,
@@ -278,7 +288,18 @@ func (h *Handler) handleConversationMessages(req *Request) *Response {
 			"extra_data":       extraData,
 			"send_status":      sendStatus,
 			"created_at":       createdAtStr,
-		})
+		}
+		// 查询被引用消息的内容快照
+		if replyToID > 0 {
+			var replyContent, replySender string
+			_ = accDB.QueryRow(
+				`SELECT COALESCE(content,''), COALESCE(sender_name,'') FROM messages WHERE id = ?`,
+				replyToID,
+			).Scan(&replyContent, &replySender)
+			m["reply_to_content"] = replyContent
+			m["reply_to_sender"] = replySender
+		}
+		messages = append(messages, m)
 	}
 
 	if messages == nil {
@@ -295,6 +316,7 @@ func (h *Handler) handleSendText(req *Request, client *Client) *Response {
 		AccountID      string `json:"account_id"`
 		ConversationID string `json:"conversation_id"`
 		Content        string `json:"content"`
+		ReplyToID      int64  `json:"reply_to_id"`
 	}
 	if err := json.Unmarshal(req.Params, &params); err != nil {
 		return NewErrorResponse(req.ID, -32602, "Invalid params: "+err.Error())
@@ -310,9 +332,14 @@ func (h *Handler) handleSendText(req *Request, client *Client) *Response {
 
 	now := time.Now().Format(time.RFC3339)
 
+	var replyToID *int64
+	if params.ReplyToID > 0 {
+		replyToID = &params.ReplyToID
+	}
+
 	result, err := accDB.Exec(
-		`INSERT INTO messages (conversation_id, sender_id, sender_name, msg_type, content, is_from_self, send_status, created_at) VALUES (?, 'mock_self', '我', 'text', ?, 1, 'sent', ?)`,
-		params.ConversationID, params.Content, now,
+		`INSERT INTO messages (conversation_id, sender_id, sender_name, msg_type, content, reply_to_id, is_from_self, send_status, created_at) VALUES (?, 'mock_self', '我', 'text', ?, ?, 1, 'sent', ?)`,
+		params.ConversationID, params.Content, replyToID, now,
 	)
 	if err != nil {
 		return NewErrorResponse(req.ID, -32000, "Insert message failed: "+err.Error())
@@ -320,10 +347,50 @@ func (h *Handler) handleSendText(req *Request, client *Client) *Response {
 
 	msgID, _ := result.LastInsertId()
 
+	// 确保会话记录存在（对没有聊天记录的新好友，从 contacts 表读取名字创建会话）
+	var existingCount int
+	_ = accDB.QueryRow(`SELECT COUNT(*) FROM conversations WHERE id = ?`, params.ConversationID).Scan(&existingCount)
+	if existingCount == 0 {
+		var contactName, contactType string
+		err := accDB.QueryRow(
+			`SELECT COALESCE(NULLIF(remark_name,''), NULLIF(nickname,''), id), COALESCE(type,'private') FROM contacts WHERE id = ?`,
+			params.ConversationID,
+		).Scan(&contactName, &contactType)
+		if err != nil {
+			contactName = params.ConversationID
+			contactType = "private"
+		}
+		_, _ = accDB.Exec(
+			`INSERT OR IGNORE INTO conversations (id, display_name, type, unread_count, last_message, last_message_at, updated_at) VALUES (?, ?, ?, 0, ?, ?, ?)`,
+			params.ConversationID, contactName, contactType, params.Content, now, now,
+		)
+	}
+
 	_, _ = accDB.Exec(
 		`UPDATE conversations SET last_message = ?, last_message_at = ?, updated_at = ? WHERE id = ?`,
 		params.Content, now, now, params.ConversationID,
 	)
+
+	// 广播会话更新事件，让 TUI 实时更新会话列表（包括转发到其他会话的情况）
+	if client != nil {
+		var convDisplayName, convType string
+		var unreadCount, isPinned int
+		_ = accDB.QueryRow(
+			`SELECT COALESCE(display_name,''), COALESCE(type,''), unread_count, is_pinned FROM conversations WHERE id = ?`,
+			params.ConversationID,
+		).Scan(&convDisplayName, &convType, &unreadCount, &isPinned)
+		client.SendEvent("event.conversation_updated", map[string]interface{}{
+			"conversation": map[string]interface{}{
+				"id":              params.ConversationID,
+				"display_name":    convDisplayName,
+				"type":            convType,
+				"last_message":    params.Content,
+				"last_message_at": now,
+				"unread_count":    unreadCount,
+				"is_pinned":       isPinned == 1,
+			},
+		})
+	}
 
 	logger.Debug("Message sent", "account", params.AccountID, "conversation", params.ConversationID, "msg_id", msgID)
 
@@ -349,10 +416,36 @@ func (h *Handler) handleRevokeMessage(req *Request) *Response {
 		return NewErrorResponse(req.ID, -32000, "Database error: "+err.Error())
 	}
 
+	// 先取得原始 content，以便手动更新 FTS 索引
+	var originalContent string
+	_ = accDB.QueryRow(`SELECT COALESCE(content,'') FROM messages WHERE id = ? AND is_from_self = 1`, params.MessageID).Scan(&originalContent)
+	if originalContent == "" {
+		// 消息不存在或不是自己发的
+		return NewErrorResponse(req.ID, -32000, "Message not found or not yours")
+	}
+
+	// 临时删除 FTS 相关 trigger，避免 UPDATE 触发时 fts5 表不存在报错
+	_, _ = accDB.Exec(`DROP TRIGGER IF EXISTS messages_au`)
+	_, _ = accDB.Exec(`DROP TRIGGER IF EXISTS messages_ai`)
+
 	result, err := accDB.Exec(
 		`UPDATE messages SET is_revoked = 1, original_content = content, content = '' WHERE id = ? AND is_from_self = 1`,
 		params.MessageID,
 	)
+
+	// 重建 trigger（仅当 fts5 表存在时）
+	var hasFts int
+	_ = accDB.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='messages_fts'`).Scan(&hasFts)
+	if hasFts > 0 {
+		_, _ = accDB.Exec(`CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+			INSERT INTO messages_fts(rowid, content) VALUES (new.id, COALESCE(new.content, ''));
+		END`)
+		_, _ = accDB.Exec(`CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN
+			INSERT INTO messages_fts(messages_fts, rowid, content) VALUES('delete', old.id, COALESCE(old.content, ''));
+			INSERT INTO messages_fts(rowid, content) VALUES (new.id, COALESCE(new.content, ''));
+		END`)
+	}
+
 	if err != nil {
 		return NewErrorResponse(req.ID, -32000, "Revoke failed: "+err.Error())
 	}
@@ -361,6 +454,10 @@ func (h *Handler) handleRevokeMessage(req *Request) *Response {
 	if rows == 0 {
 		return NewErrorResponse(req.ID, -32000, "Message not found or not yours")
 	}
+
+	// 手动更新 FTS 索引（忽略 fts5 不可用的情况）
+	_, _ = accDB.Exec(`INSERT OR IGNORE INTO messages_fts(messages_fts, rowid, content) VALUES('delete', ?, ?)`, params.MessageID, originalContent)
+	_, _ = accDB.Exec(`INSERT OR IGNORE INTO messages_fts(rowid, content) VALUES (?, '')`, params.MessageID)
 
 	logger.Debug("Message revoked", "account", params.AccountID, "msg_id", params.MessageID)
 	return NewResponse(req.ID, map[string]interface{}{})
@@ -389,49 +486,58 @@ func (h *Handler) handleMessageSearch(req *Request) *Response {
 		return NewErrorResponse(req.ID, -32000, "Database error: "+err.Error())
 	}
 
-	var rows interface{ Next() bool; Scan(...interface{}) error; Close() error }
-	var queryErr error
+	// 检测 FTS5 是否可用
+	var ftsCount int
+	_ = accDB.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='messages_fts'`).Scan(&ftsCount)
+	useFTS := ftsCount > 0
 
-	// 构建 WHERE 子句
-	senderFilter := ""
-	senderArgs := []interface{}{params.Query}
-	if params.SenderID != "" {
-		senderFilter = " AND m.sender_id = ?"
-		senderArgs = append(senderArgs, params.SenderID)
-	}
+	selectCols := `m.id, m.conversation_id, m.sender_id, m.sender_name, m.msg_type,
+	               COALESCE(m.content,''), m.is_from_self, m.is_revoked, m.created_at`
 
-	if params.ConversationID != "" {
-		senderArgs = append([]interface{}{params.Query, params.ConversationID}, senderArgs[1:]...)
-		q := fmt.Sprintf(
-			`SELECT m.id, m.conversation_id, m.sender_id, m.sender_name, m.msg_type,
-			        COALESCE(m.content,''), m.is_from_self, m.is_revoked, m.created_at
-			 FROM messages_fts f
-			 JOIN messages m ON m.id = f.rowid
-			 WHERE f.content MATCH ? AND m.conversation_id = ?%s
-			 ORDER BY m.id DESC LIMIT ?`, senderFilter)
-		args := []interface{}{params.Query, params.ConversationID}
-		if params.SenderID != "" {
-			args = append(args, params.SenderID)
+	var (
+		sqlStr string
+		args   []interface{}
+	)
+
+	if useFTS {
+		// FTS5 精确全文搜索
+		if params.ConversationID != "" {
+			sqlStr = fmt.Sprintf(
+				`SELECT %s FROM messages_fts f
+				 JOIN messages m ON m.id = f.rowid
+				 WHERE f.content MATCH ? AND m.conversation_id = ?`, selectCols)
+			args = []interface{}{params.Query, params.ConversationID}
+		} else {
+			sqlStr = fmt.Sprintf(
+				`SELECT %s FROM messages_fts f
+				 JOIN messages m ON m.id = f.rowid
+				 WHERE f.content MATCH ?`, selectCols)
+			args = []interface{}{params.Query}
 		}
-		args = append(args, params.Limit)
-		r, e := accDB.Query(q, args...)
-		rows, queryErr = r, e
 	} else {
-		q := fmt.Sprintf(
-			`SELECT m.id, m.conversation_id, m.sender_id, m.sender_name, m.msg_type,
-			        COALESCE(m.content,''), m.is_from_self, m.is_revoked, m.created_at
-			 FROM messages_fts f
-			 JOIN messages m ON m.id = f.rowid
-			 WHERE f.content MATCH ?%s
-			 ORDER BY m.id DESC LIMIT ?`, senderFilter)
-		args := []interface{}{params.Query}
-		if params.SenderID != "" {
-			args = append(args, params.SenderID)
+		// FTS5 不可用，fallback 到 LIKE 全表扫描
+		likeQuery := "%" + strings.ReplaceAll(params.Query, "%", "\\%") + "%"
+		if params.ConversationID != "" {
+			sqlStr = fmt.Sprintf(
+				`SELECT %s FROM messages m
+				 WHERE m.content LIKE ? ESCAPE '\' AND m.conversation_id = ?`, selectCols)
+			args = []interface{}{likeQuery, params.ConversationID}
+		} else {
+			sqlStr = fmt.Sprintf(
+				`SELECT %s FROM messages m
+				 WHERE m.content LIKE ? ESCAPE '\'`, selectCols)
+			args = []interface{}{likeQuery}
 		}
-		args = append(args, params.Limit)
-		r, e := accDB.Query(q, args...)
-		rows, queryErr = r, e
 	}
+
+	if params.SenderID != "" {
+		sqlStr += " AND m.sender_id = ?"
+		args = append(args, params.SenderID)
+	}
+	sqlStr += " ORDER BY m.id DESC LIMIT ?"
+	args = append(args, params.Limit)
+
+	rows, queryErr := accDB.Query(sqlStr, args...)
 	if queryErr != nil {
 		return NewErrorResponse(req.ID, -32000, "Search error: "+queryErr.Error())
 	}
@@ -538,7 +644,9 @@ func (h *Handler) handleContactList(req *Request) *Response {
 	}
 
 	rows, err := accDB.Query(
-		`SELECT id, COALESCE(username, ''), COALESCE(nickname, ''), COALESCE(remark_name, ''), COALESCE(avatar_url, ''), COALESCE(type, ''), COALESCE(signature, ''), COALESCE(updated_at, '')
+		`SELECT id, COALESCE(username, ''), COALESCE(nickname, ''), COALESCE(remark_name, ''), COALESCE(avatar_url, ''),
+		        COALESCE(type, ''), COALESCE(signature, ''), COALESCE(sex, 0), COALESCE(province, ''), COALESCE(city, ''),
+		        COALESCE(country, ''), COALESCE(star, 0), COALESCE(updated_at, '')
 		 FROM contacts ORDER BY nickname`,
 	)
 	if err != nil {
@@ -548,8 +656,10 @@ func (h *Handler) handleContactList(req *Request) *Response {
 
 	var contacts []map[string]interface{}
 	for rows.Next() {
-		var id, username, nickname, remarkName, avatarURL, contactType, signature, updatedAt string
-		if err := rows.Scan(&id, &username, &nickname, &remarkName, &avatarURL, &contactType, &signature, &updatedAt); err != nil {
+		var id, username, nickname, remarkName, avatarURL, contactType, signature, province, city, country, updatedAt string
+		var sex, star int
+		if err := rows.Scan(&id, &username, &nickname, &remarkName, &avatarURL, &contactType, &signature,
+			&sex, &province, &city, &country, &star, &updatedAt); err != nil {
 			logger.Error("Failed to scan contact", "err", err)
 			continue
 		}
@@ -561,6 +671,11 @@ func (h *Handler) handleContactList(req *Request) *Response {
 			"avatar_url":  avatarURL,
 			"type":        contactType,
 			"signature":   signature,
+			"sex":         sex,
+			"province":    province,
+			"city":        city,
+			"country":     country,
+			"star":        star == 1,
 			"updated_at":  updatedAt,
 		})
 	}

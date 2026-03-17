@@ -1,15 +1,15 @@
 {
   "users": [
-    {"id": "user_zhang", "name": "张三",   "nickname": "张三",   "remark": "",     "signature": "努力工作，快乐生活"},
-    {"id": "user_li",    "name": "李四",   "nickname": "老李",   "remark": "李四", "signature": "前端搬砖工"},
-    {"id": "user_wang",  "name": "王五",   "nickname": "王哥",   "remark": "王五", "signature": "运动是生活的一部分"},
-    {"id": "user_zhao",  "name": "赵六",   "nickname": "赵六",   "remark": "小赵", "signature": "家和万事兴"},
-    {"id": "user_chen",  "name": "陈七",   "nickname": "陈七",   "remark": "",     "signature": "吃货本货，爱聚餐"},
-    {"id": "user_sun",   "name": "孙八",   "nickname": "八哥",   "remark": "孙八", "signature": "做产品的"},
-    {"id": "user_zhou",  "name": "周九",   "nickname": "周九",   "remark": "",     "signature": "设计师在此"},
-    {"id": "user_wu",    "name": "吴十",   "nickname": "小吴",   "remark": "小吴", "signature": "运维工程师"},
-    {"id": "user_xiao",  "name": "萧十一", "nickname": "萧萧",   "remark": "",     "signature": "Backend is my life"},
-    {"id": "user_pan",   "name": "潘十二", "nickname": "潘哥",   "remark": "老潘", "signature": "大数据搬运工"}
+    {"id": "user_zhang", "name": "张三",   "nickname": "张三",   "remark": "",     "signature": "努力工作，快乐生活",     "sex": 1, "province": "北京",   "city": "朝阳区"},
+    {"id": "user_li",    "name": "李四",   "nickname": "老李",   "remark": "李四", "signature": "前端搬砖工",             "sex": 1, "province": "上海",   "city": "浦东新区"},
+    {"id": "user_wang",  "name": "王五",   "nickname": "王哥",   "remark": "王五", "signature": "运动是生活的一部分",     "sex": 1, "province": "广东",   "city": "深圳"},
+    {"id": "user_zhao",  "name": "赵六",   "nickname": "赵六",   "remark": "小赵", "signature": "家和万事兴",             "sex": 2, "province": "浙江",   "city": "杭州"},
+    {"id": "user_chen",  "name": "陈七",   "nickname": "陈七",   "remark": "",     "signature": "吃货本货，爱聚餐",       "sex": 2, "province": "四川",   "city": "成都"},
+    {"id": "user_sun",   "name": "孙八",   "nickname": "八哥",   "remark": "孙八", "signature": "做产品的",               "sex": 1, "province": "北京",   "city": "海淀区"},
+    {"id": "user_zhou",  "name": "周九",   "nickname": "周九",   "remark": "",     "signature": "设计师在此",             "sex": 2, "province": "上海",   "city": "静安区"},
+    {"id": "user_wu",    "name": "吴十",   "nickname": "小吴",   "remark": "小吴", "signature": "运维工程师",             "sex": 1, "province": "江苏",   "city": "南京"},
+    {"id": "user_xiao",  "name": "萧十一", "nickname": "萧萧",   "remark": "",     "signature": "Backend is my life",    "sex": 1, "province": "广东",   "city": "广州"},
+    {"id": "user_pan",   "name": "潘十二", "nickname": "潘哥",   "remark": "老潘", "signature": "大数据搬运工",           "sex": 1, "province": "湖北",   "city": "武汉"}
   ],
   "groups": [
     {"id": "group_work",   "name": "技术研发组",   "members": ["user_zhang", "user_li", "user_wang", "user_xiao", "user_wu", "mock_self"]},

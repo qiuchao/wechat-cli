@@ -238,41 +238,99 @@ fn render_contact_detail(frame: &mut Frame, area: Rect, app: &App, theme: &Theme
 fn render_contact_info(frame: &mut Frame, area: Rect, c: &Contact, theme: &Theme) {
     let display_name = if !c.remark_name.is_empty() {
         c.remark_name.clone()
-    } else {
+    } else if !c.nickname.is_empty() {
         c.nickname.clone()
+    } else {
+        c.username.clone()
     };
+
+    let sex_label = match c.sex {
+        1 => "♂ 男",
+        2 => "♀ 女",
+        _ => "",
+    };
+    let type_label = match c.contact_type.as_str() {
+        "group" => "群组",
+        "official" => "公众号",
+        _ => "好友",
+    };
+    let star_label = if c.star { " ★ 星标好友" } else { "" };
+
+    let mut header_spans = vec![
+        Span::styled(
+            format!("  {}", display_name),
+            Style::default().fg(theme.title).add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if !star_label.is_empty() {
+        header_spans.push(Span::styled(
+            star_label.to_string(),
+            Style::default().fg(Color::Rgb(249, 226, 175)).add_modifier(Modifier::BOLD),
+        ));
+    }
 
     let mut lines = vec![
         Line::from(""),
-        // 大名字标题
-        Line::from(vec![Span::styled(
-            format!("  {}", display_name),
-            Style::default()
-                .fg(theme.title)
-                .add_modifier(Modifier::BOLD),
-        )]),
+        Line::from(header_spans),
         Line::from(""),
     ];
 
-    // 字段行
     let field_style = Style::default().fg(theme.dim);
     let value_style = Style::default().fg(theme.fg);
 
-    let fields: Vec<(&str, &str)> = vec![
-        ("昵称", &c.nickname),
-        ("备注", &c.remark_name),
-        ("微信号", &c.username),
-        ("类型", &c.contact_type),
-        ("签名", &c.signature),
-    ];
+    macro_rules! field_line {
+        ($label:expr, $val:expr) => {
+            if !$val.is_empty() {
+                lines.push(Line::from(vec![
+                    Span::styled(format!("  {:>6}  ", $label), field_style),
+                    Span::styled($val.to_string(), value_style),
+                ]));
+            }
+        };
+    }
 
-    for (label, value) in &fields {
-        if value.is_empty() {
-            continue;
-        }
+    field_line!("昵称", &c.nickname);
+    if c.remark_name != c.nickname && !c.remark_name.is_empty() {
+        field_line!("备注", &c.remark_name);
+    }
+    field_line!("微信号", &c.username);
+    if !sex_label.is_empty() {
         lines.push(Line::from(vec![
-            Span::styled(format!("  {:>4}  ", label), field_style),
-            Span::styled(value.to_string(), value_style),
+            Span::styled(format!("  {:>6}  ", "性别"), field_style),
+            Span::styled(sex_label.to_string(), value_style),
+        ]));
+    }
+    // 地区
+    let region = [c.country.as_str(), c.province.as_str(), c.city.as_str()]
+        .iter()
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !region.is_empty() {
+        field_line!("地区", &region);
+    }
+    lines.push(Line::from(vec![
+        Span::styled(format!("  {:>6}  ", "类型"), field_style),
+        Span::styled(type_label.to_string(), value_style),
+    ]));
+    if !c.signature.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled("  签名  ".to_string(), field_style),
+        ]));
+        for sig_line in c.signature.lines() {
+            lines.push(Line::from(vec![
+                Span::styled("          ".to_string(), value_style),
+                Span::styled(sig_line.to_string(), Style::default().fg(theme.fg).add_modifier(Modifier::ITALIC)),
+            ]));
+        }
+    }
+    if !c.updated_at.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled(format!("  {:>6}  ", "更新"), field_style),
+            Span::styled(c.updated_at.chars().take(16).collect::<String>(), Style::default().fg(theme.dim)),
         ]));
     }
 

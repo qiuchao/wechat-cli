@@ -5,7 +5,9 @@ mod friend_requests;
 mod auto_reply;
 
 use crate::app::{App, ContactFocus, FocusPane, InputMode, MessageAction, ViewMode};
+use chrono::Datelike;
 use crate::theme::Theme;
+use unicode_width::UnicodeWidthStr;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -88,50 +90,63 @@ fn render_title_bar(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
 
     let tab_conv = if !is_contacts {
         Span::styled(
-            " 💬 会话 ",
+            " 会话 ",
             Style::default()
                 .fg(theme.bg)
                 .bg(theme.title)
                 .add_modifier(Modifier::BOLD),
         )
     } else {
-        Span::styled(" 💬 会话 ", Style::default().fg(theme.dim))
+        Span::styled(" 会话 ", Style::default().fg(theme.dim))
     };
 
     let tab_contacts = if is_contacts {
         Span::styled(
-            " 👥 好友 ",
+            " 好友 ",
             Style::default()
                 .fg(theme.bg)
                 .bg(theme.title)
                 .add_modifier(Modifier::BOLD),
         )
     } else {
-        Span::styled(" 👥 好友 ", Style::default().fg(theme.dim))
+        Span::styled(" 好友 ", Style::default().fg(theme.dim))
     };
 
-    // 好友请求 badge
+    // 未读消息 badge：有未读才显示
+    let total_unread: i64 = app.conversations.iter()
+        .filter(|c| !c.is_muted)
+        .map(|c| c.unread_count)
+        .sum();
+    let unread_badge = if total_unread > 0 {
+        Span::styled(
+            format!(" 未读 {} ", total_unread),
+            Style::default().fg(Color::Rgb(243, 139, 168)).add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::styled("", Style::default())
+    };
     let req_badge = if app.pending_friend_requests > 0 {
         Span::styled(
-            format!(" 🔔{} ", app.pending_friend_requests),
-            Style::default().fg(Color::Rgb(243, 139, 168)).add_modifier(Modifier::BOLD),
+            format!(" 请求 {} ", app.pending_friend_requests),
+            Style::default().fg(Color::Rgb(250, 179, 135)).add_modifier(Modifier::BOLD),
         )
     } else {
         Span::styled("", Style::default())
     };
 
     let line = Line::from(vec![
-        Span::styled(" WeChat ", Style::default().fg(theme.title).add_modifier(Modifier::BOLD)),
+        Span::styled(" WeChat TUI ", Style::default().fg(theme.title).add_modifier(Modifier::BOLD)),
         Span::styled("│ ", Style::default().fg(theme.border)),
         tab_conv,
         Span::styled(" ", Style::default()),
         tab_contacts,
         Span::styled("  │ ", Style::default().fg(theme.border)),
+        unread_badge,
         req_badge,
         Span::styled(format!("{} ", status_icon), Style::default().fg(status_color)),
         Span::styled(account_label.to_string(), Style::default().fg(theme.fg)),
         Span::styled(
-            format!("  F2 好友  F3 请求  /theme {}", theme.kind.name().to_lowercase()),
+            "  F2 好友  F3 请求",
             Style::default().fg(theme.dim),
         ),
         if app.dnd_enabled {
@@ -166,12 +181,15 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         (ViewMode::AutoReply, _, _, _) =>
             "j/k 导航 │ Space 启用/禁用 │ d 删除 │ Esc 返回",
         (ViewMode::Conversations, _, _, _) =>
-            "j/k 导航 │ Enter 打开 │ P 置顶 │ M 静音 │ F2 好友 │ F3 请求 │ / 搜索 │ q 退出",
+            "j/k 导航 │ Enter 打开 │ P 置顶 │ M 静音 │ F2 好友 │ F3 请求 │ / 命令 │ Ctrl+F 搜索 │ q 退出",
         (ViewMode::Chat, InputMode::Normal, FocusPane::ConversationList, _) =>
             "Tab 切换面板 │ P 置顶 │ M 静音 │ F2 好友 │ Esc 返回",
         (ViewMode::Chat, InputMode::Normal, FocusPane::MessageList, MessageAction::None)
+            if app.multi_select_mode =>
+            "空格 勾选/取消 │ j/k 移动 │ Enter/f 转发所选 │ Esc 退出多选",
+        (ViewMode::Chat, InputMode::Normal, FocusPane::MessageList, MessageAction::None)
             if app.selected_message.is_some() =>
-            "j/k 选消息 │ Enter 菜单 │ o 打开 │ r 重试 │ G 群成员 │ I 统计 │ Esc 取消选中",
+            "j/k 选消息 │ 空格 多选 │ Enter 菜单 │ o 打开 │ r 重试 │ G 群成员 │ Esc 取消选中",
         (ViewMode::Chat, InputMode::Normal, FocusPane::MessageList, MessageAction::Menu(_)) =>
             "j/k 移动 │ Enter 确认 │ Esc 关闭菜单",
         (ViewMode::Chat, InputMode::Normal, FocusPane::MessageList, _) if !app.highlight_query.is_empty() =>
@@ -235,17 +253,26 @@ fn render_search_overlay(frame: &mut Frame, area: Rect, app: &App, theme: &Theme
     frame.render_widget(input_text, layout[0]);
 
     // 搜索结果列表
+    let n_conv = app.search_conv_results.len();
+    let n_msg = app.search_results.len();
+    let total = n_conv + n_msg;
+
+    let result_title = if total > 0 {
+        format!(" 结果：{} 个联系人/群组，{} 条消息 ", n_conv, n_msg)
+    } else {
+        " 结果 ".to_string()
+    };
     let result_block = Block::default()
-        .title(format!(" 结果 ({}) ", app.search_results.len()))
+        .title(result_title)
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.border))
         .style(Style::default().bg(theme.bg));
 
-    if app.search_results.is_empty() {
+    if total == 0 {
         let empty = if app.search_query.is_empty() {
-            "输入关键词开始搜索..."
+            "输入关键词搜索联系人、群组或聊天记录..."
         } else {
-            "未找到相关消息"
+            "未找到相关内容"
         };
         frame.render_widget(
             Paragraph::new(empty)
@@ -258,39 +285,84 @@ fn render_search_overlay(frame: &mut Frame, area: Rect, app: &App, theme: &Theme
     }
 
     let inner_w = layout[1].width.saturating_sub(4) as usize;
-    let items: Vec<ListItem> = app
-        .search_results
-        .iter()
-        .map(|msg| {
+    let sel = app.search_selected;
+
+    let mut items: Vec<ListItem> = Vec::new();
+
+    // ── 联系人/会话结果 ───────────────────────────────────────────────────────
+    if n_conv > 0 {
+        items.push(ListItem::new(Line::from(Span::styled(
+            "  联系人 / 群组",
+            Style::default().fg(theme.dim).add_modifier(Modifier::ITALIC),
+        ))));
+        for conv in &app.search_conv_results {
+            let type_icon = match conv.conv_type.as_str() {
+                "group" => "󰙍 ",
+                _ => "󰀉 ",
+            };
+            let name_w = inner_w.saturating_sub(type_icon.len() + 2);
+            let name = truncate_str(&conv.display_name, name_w);
+            let last_msg = truncate_str(&conv.last_message, inner_w.saturating_sub(2));
+            let line1 = Line::from(vec![
+                Span::styled("  ", Style::default()),
+                Span::styled(
+                    format!("{}{}", type_icon, name),
+                    Style::default().fg(theme.title).add_modifier(Modifier::BOLD),
+                ),
+            ]);
+            let line2 = Line::from(Span::styled(
+                format!("  {}", last_msg),
+                Style::default().fg(theme.dim),
+            ));
+            items.push(ListItem::new(ratatui::text::Text::from(vec![line1, line2])));
+        }
+    }
+
+    // ── 消息结果 ──────────────────────────────────────────────────────────────
+    if n_msg > 0 {
+        items.push(ListItem::new(Line::from(Span::styled(
+            "  聊天记录",
+            Style::default().fg(theme.dim).add_modifier(Modifier::ITALIC),
+        ))));
+        for msg in &app.search_results {
             let conv_name = app
                 .conversations
                 .iter()
                 .find(|c| c.id == msg.conversation_id)
                 .map(|c| c.display_name.as_str())
                 .unwrap_or(&msg.conversation_id);
-            let sender = if msg.is_from_self {
-                "我".to_string()
-            } else {
-                msg.sender_name.clone()
-            };
-            let preview = truncate_str(&msg.content, inner_w.saturating_sub(conv_name.len() + 4));
+            let sender = if msg.is_from_self { "我".to_string() } else { msg.sender_name.clone() };
+            let preview = truncate_str(&msg.content, inner_w.saturating_sub(conv_name.len() + sender.len() + 6));
+            let time = format_time_short(&msg.created_at);
             let line1 = Line::from(vec![
+                Span::styled("  ", Style::default()),
                 Span::styled(
                     conv_name.to_string(),
                     Style::default().fg(theme.title).add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(
-                    format!(" · {}", sender),
-                    Style::default().fg(theme.dim),
-                ),
+                Span::styled(format!(" · {}", sender), Style::default().fg(theme.dim)),
+                Span::styled(format!("  {}", time), Style::default().fg(theme.dim)),
             ]);
             let line2 = Line::from(Span::styled(
-                preview,
+                format!("  {}", preview),
                 Style::default().fg(theme.fg),
             ));
-            ListItem::new(ratatui::text::Text::from(vec![line1, line2]))
-        })
-        .collect();
+            items.push(ListItem::new(ratatui::text::Text::from(vec![line1, line2])));
+        }
+    }
+
+    // 计算实际列表中对应 selected 的行号（要跳过分组标题行）
+    // 联系人区：1个标题 + n_conv 项；消息区：1个标题 + n_msg 项
+    let list_idx = if sel < n_conv {
+        1 + sel  // 跳过联系人标题
+    } else {
+        let msg_idx = sel - n_conv;
+        if n_conv > 0 {
+            1 + n_conv + 1 + msg_idx  // 联系人标题 + 联系人 + 消息标题
+        } else {
+            1 + msg_idx               // 只有消息标题
+        }
+    };
 
     let list = List::new(items)
         .block(result_block)
@@ -298,39 +370,81 @@ fn render_search_overlay(frame: &mut Frame, area: Rect, app: &App, theme: &Theme
         .highlight_symbol("▸ ");
 
     let mut state = ListState::default();
-    state.select(Some(app.search_selected));
+    state.select(Some(list_idx));
     frame.render_stateful_widget(list, layout[1], &mut state);
+}
+
+fn format_time_short(s: &str) -> String {
+    if s.is_empty() { return String::new(); }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        let today = chrono::Local::now().date_naive();
+        let msg_date = dt.date_naive();
+        return if msg_date == today {
+            dt.format("%H:%M").to_string()
+        } else if dt.date_naive().year() == today.year() {
+            dt.format("%m/%d").to_string()
+        } else {
+            dt.format("%Y/%m/%d").to_string()
+        };
+    }
+    String::new()
 }
 
 fn render_forward_overlay(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     let popup = centered_rect(50, 70, area);
     frame.render_widget(Clear, popup);
 
-    // 预览转发内容
+    // 预览转发内容（单条 or 多条）
+    let is_multi = !app.forward_messages.is_empty();
+    let preview_height = if is_multi {
+        (app.forward_messages.len() as u16 + 2).min(6)
+    } else {
+        3
+    };
+
     let layout = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Min(0)])
+        .constraints([Constraint::Length(preview_height), Constraint::Min(0)])
         .split(popup);
 
-    let preview = app
-        .forward_message
-        .as_ref()
-        .map(|m| m.content.lines().next().unwrap_or("").to_string())
-        .unwrap_or_default();
-
     let preview_block = Block::default()
-        .title(" 转发消息 ")
+        .title(if is_multi {
+            format!(" 转发 {} 条消息 ", app.forward_messages.len())
+        } else {
+            " 转发消息 ".to_string()
+        })
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.title))
         .style(Style::default().bg(theme.bg));
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            truncate_str(&preview, layout[0].width.saturating_sub(4) as usize),
-            Style::default().fg(theme.dim),
-        )))
-        .block(preview_block),
-        layout[0],
-    );
+
+    let w = layout[0].width.saturating_sub(4) as usize;
+    if is_multi {
+        let preview_lines: Vec<Line> = app.forward_messages.iter().enumerate().map(|(i, m)| {
+            let snippet: String = m.content.lines().next().unwrap_or("").chars().take(w.saturating_sub(4)).collect();
+            Line::from(vec![
+                Span::styled(format!(" {}. ", i + 1), Style::default().fg(theme.title)),
+                Span::styled(snippet, Style::default().fg(theme.dim)),
+            ])
+        }).collect();
+        frame.render_widget(
+            Paragraph::new(preview_lines).block(preview_block),
+            layout[0],
+        );
+    } else {
+        let preview = app
+            .forward_message
+            .as_ref()
+            .map(|m| m.content.lines().next().unwrap_or("").to_string())
+            .unwrap_or_default();
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncate_str(&preview, w),
+                Style::default().fg(theme.dim),
+            )))
+            .block(preview_block),
+            layout[0],
+        );
+    }
 
     // 会话选择列表
     let conv_block = Block::default()
@@ -358,30 +472,99 @@ fn render_forward_overlay(frame: &mut Frame, area: Rect, app: &App, theme: &Them
 }
 
 fn render_command_overlay(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
-    let height = 3u16;
-    let width = area.width.min(60);
-    let x = (area.width.saturating_sub(width)) / 2;
-    let y = area.height.saturating_sub(height + 2);
-    let popup = Rect { x, y, width, height };
+    let suggestions = app.command_suggestions();
+    let n = suggestions.len();
 
+    // 与帮助弹窗相同的居中大框
+    let popup = centered_rect(70, 80, area);
     frame.render_widget(Clear, popup);
 
-    let block = Block::default()
+    // 外层大框
+    let outer_block = Block::default()
         .title(" 命令 ")
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.title))
         .style(Style::default().bg(theme.bg));
+    let inner = outer_block.inner(popup);
+    frame.render_widget(outer_block, popup);
 
-    let line = Line::from(vec![
-        Span::styled("/", Style::default().fg(theme.title).add_modifier(Modifier::BOLD)),
-        Span::styled(
-            app.command_input.clone(),
-            Style::default().fg(theme.input_fg),
-        ),
+    // 内部布局：输入行（1行） + 分隔线（1行） + 建议列表（剩余）
+    let layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Length(1), Constraint::Min(0)])
+        .split(inner);
+
+    // ── 输入行
+    let input_line = Line::from(vec![
+        Span::styled(" /", Style::default().fg(theme.title).add_modifier(Modifier::BOLD)),
+        Span::styled(app.command_input.clone(), Style::default().fg(theme.input_fg)),
         Span::styled("█", Style::default().fg(theme.title)),
     ]);
+    frame.render_widget(Paragraph::new(input_line), layout[0]);
 
-    frame.render_widget(Paragraph::new(line).block(block), popup);
+    // ── 分隔线
+    let sep = "─".repeat(inner.width as usize);
+    frame.render_widget(
+        Paragraph::new(Span::styled(sep, Style::default().fg(theme.border))),
+        layout[1],
+    );
+
+    // ── 建议列表
+    let list_area = layout[2];
+    // list_area 已是 outer_block.inner 的内部区域，直接用宽度
+    let inner_w = list_area.width as usize;
+    let max_show = list_area.height.saturating_sub(if n > list_area.height as usize { 1 } else { 0 }) as usize;
+
+    let items: Vec<ListItem> = suggestions.iter().enumerate().take(max_show).map(|(i, (name, hint, desc))| {
+        let is_sel = app.command_suggestion_idx == Some(i);
+        let bg = if is_sel { theme.selected_bg } else { theme.bg };
+
+        let left = if hint.is_empty() {
+            format!(" /{}", name)
+        } else {
+            format!(" /{}  {}", name, hint)
+        };
+        // 右侧描述末尾加一个空格做边距
+        let right = format!("{} ", desc);
+
+        // 用 unicode_width 正确计算中文/全角字符宽度
+        let left_w = UnicodeWidthStr::width(left.as_str());
+        let right_w = UnicodeWidthStr::width(right.as_str());
+        let pad = inner_w.saturating_sub(left_w + right_w);
+
+        ListItem::new(Line::from(vec![
+            Span::styled(
+                left,
+                Style::default()
+                    .fg(if is_sel { theme.title } else { theme.fg })
+                    .bg(bg)
+                    .add_modifier(if is_sel { Modifier::BOLD } else { Modifier::empty() }),
+            ),
+            Span::styled(" ".repeat(pad), Style::default().bg(bg)),
+            Span::styled(
+                right,
+                Style::default()
+                    .fg(if is_sel { Color::Rgb(166, 227, 161) } else { theme.dim })
+                    .bg(bg)
+                    .add_modifier(Modifier::ITALIC),
+            ),
+        ]))
+    }).collect();
+
+    frame.render_widget(List::new(items).style(Style::default().bg(theme.bg)), list_area);
+
+    // 超出时底部显示省略提示
+    if n > max_show && max_show < list_area.height as usize {
+        let more_y = list_area.y + list_area.height.saturating_sub(1);
+        let more_area = Rect { x: list_area.x, y: more_y, width: list_area.width, height: 1 };
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                format!(" … 还有 {} 条，继续输入筛选", n - max_show),
+                Style::default().fg(theme.dim).add_modifier(Modifier::ITALIC),
+            )),
+            more_area,
+        );
+    }
 }
 
 fn render_help(frame: &mut Frame, area: Rect, theme: &Theme) {
@@ -403,7 +586,8 @@ fn render_help(frame: &mut Frame, area: Rect, theme: &Theme) {
         Line::from("  Enter       打开会话（自动保存草稿）"),
         Line::from("  P           置顶/取消置顶"),
         Line::from("  M           静音/取消静音"),
-        Line::from("  /           全局搜索消息"),
+        Line::from("  /           命令模式（输入命令，如 /theme dark）"),
+        Line::from("  Ctrl+F      全局搜索消息/联系人"),
         Line::from(""),
         Line::from(Span::styled(
             "好友列表",
@@ -429,9 +613,20 @@ fn render_help(frame: &mut Frame, area: Rect, theme: &Theme) {
         Line::from("  j/k / ↑↓   选中上/下一条消息"),
         Line::from("  PageUp/Dn   整页滚动"),
         Line::from("  Enter       打开操作菜单"),
-        Line::from("  /           会话内搜索"),
+        Line::from("  空格         进入多选 / 勾选当前消息"),
+        Line::from("  /           命令模式"),
+        Line::from("  Ctrl+F      会话内搜索"),
         Line::from("  i           开始输入"),
         Line::from("  Esc         取消选中 / 返回"),
+        Line::from(""),
+        Line::from(Span::styled(
+            "多选模式",
+            Style::default().fg(theme.title).add_modifier(Modifier::BOLD),
+        )),
+        Line::from("  空格         勾选/取消当前消息"),
+        Line::from("  j/k         移动并继续勾选"),
+        Line::from("  Enter / f   转发所有已勾选消息"),
+        Line::from("  Esc         退出多选模式"),
         Line::from(""),
         Line::from(Span::styled(
             "操作菜单",

@@ -54,6 +54,10 @@ func (m *DBManager) MainDB() *sql.DB {
 	return m.mainDB
 }
 
+func (m *DBManager) DataDir() string {
+	return m.dataDir
+}
+
 func (m *DBManager) AccountDB(accountID string) (*sql.DB, error) {
 	m.mu.RLock()
 	db, ok := m.accountDBs[accountID]

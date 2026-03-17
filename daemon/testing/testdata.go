@@ -12,9 +12,14 @@ type TestData struct {
 }
 
 type TestUser struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	Nickname string `json:"nickname"`
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Nickname  string `json:"nickname"`
+	Remark    string `json:"remark"`
+	Signature string `json:"signature"`
+	Sex       int    `json:"sex"`
+	Province  string `json:"province"`
+	City      string `json:"city"`
 }
 
 type TestGroup struct {

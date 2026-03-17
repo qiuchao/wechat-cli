@@ -45,6 +45,7 @@ pub struct Theme {
     pub status_offline: Color,
     pub dim: Color,
     pub timestamp: Color,
+    pub pinned_bg: Color,
     pub kind: ThemeKind,
 }
 
@@ -67,6 +68,7 @@ impl Theme {
             status_offline: Color::Rgb(243, 139, 168),
             dim: Color::Rgb(108, 112, 134),
             timestamp: Color::Rgb(108, 112, 134),
+            pinned_bg: Color::Rgb(45, 50, 68),
         }
     }
 
@@ -88,6 +90,7 @@ impl Theme {
             status_offline: Color::Rgb(200, 50, 50),
             dim: Color::Rgb(150, 150, 150),
             timestamp: Color::Rgb(150, 150, 150),
+            pinned_bg: Color::Rgb(225, 235, 255),
         }
     }
 
@@ -109,6 +112,7 @@ impl Theme {
             status_offline: Color::Rgb(220, 50, 47),
             dim: Color::Rgb(88, 110, 117),
             timestamp: Color::Rgb(88, 110, 117),
+            pinned_bg: Color::Rgb(7, 64, 76),
         }
     }
 
@@ -130,6 +134,7 @@ impl Theme {
             status_offline: Color::Rgb(191, 97, 106),
             dim: Color::Rgb(76, 86, 106),
             timestamp: Color::Rgb(76, 86, 106),
+            pinned_bg: Color::Rgb(59, 70, 92),
         }
     }
 
