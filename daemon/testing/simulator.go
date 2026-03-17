@@ -291,21 +291,32 @@ func (s *MessageSimulator) sendRandomMessage(rng *rand.Rand) {
 	var conversationID string
 	var senderName string
 
+	isAt := false
 	if isGroup && len(s.testData.Groups) > 0 {
 		group := s.testData.Groups[rng.Intn(len(s.testData.Groups))]
 		conversationID = group.ID
 		senderName = user.Nickname
+		// 20% chance of @me in group messages
+		if rng.Intn(5) == 0 {
+			isAt = true
+			content = "@我 " + content
+		}
 	} else {
 		conversationID = user.ID
 		senderName = user.Nickname
 	}
 
+	var extraData string
+	if isAt {
+		extraData = `{"is_at":"true"}`
+	}
+
 	now := time.Now().Format(time.RFC3339)
 
 	result, err := s.db.Exec(
-		`INSERT INTO messages (conversation_id, sender_id, sender_name, msg_type, content, is_from_self, created_at)
-		 VALUES (?, ?, ?, 'text', ?, 0, ?)`,
-		conversationID, user.ID, senderName, content, now,
+		`INSERT INTO messages (conversation_id, sender_id, sender_name, msg_type, content, extra_data, is_from_self, created_at)
+		 VALUES (?, ?, ?, 'text', ?, ?, 0, ?)`,
+		conversationID, user.ID, senderName, content, extraData, now,
 	)
 	if err != nil {
 		logger.Error("Simulator: failed to insert message", "err", err)
@@ -335,7 +346,9 @@ func (s *MessageSimulator) sendRandomMessage(rng *rand.Rand) {
 				"sender_name":     senderName,
 				"msg_type":        "text",
 				"content":         content,
+				"extra_data":      extraData,
 				"is_from_self":    false,
+				"is_at":           isAt,
 				"created_at":      now,
 			},
 		})

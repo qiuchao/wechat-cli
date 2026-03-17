@@ -201,9 +201,32 @@ pub struct Message {
     /// 引用消息的发送者名
     #[serde(default)]
     pub reply_to_sender: String,
+    /// 附加数据 (JSON string from daemon, includes is_at etc.)
+    #[serde(default)]
+    pub extra_data: String,
+    /// 是否 @了自己
+    #[serde(default)]
+    pub is_at: bool,
     /// 仅本地状态，不从服务端反序列化
     #[serde(skip)]
     pub send_status: Option<SendStatus>,
+}
+
+impl Message {
+    /// Check if this message is an @mention, from either the direct field or extra_data JSON.
+    pub fn is_at_me(&self) -> bool {
+        if self.is_at {
+            return true;
+        }
+        if !self.extra_data.is_empty() {
+            if let Ok(map) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&self.extra_data) {
+                if let Some(v) = map.get("is_at") {
+                    return v == "true" || v == true;
+                }
+            }
+        }
+        false
+    }
 }
 
 pub struct App {

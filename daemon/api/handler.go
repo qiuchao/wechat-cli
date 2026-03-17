@@ -11,6 +11,7 @@ import (
 	"github.com/qiuchao/wechat-cli/daemon/config"
 	"github.com/qiuchao/wechat-cli/daemon/logger"
 	"github.com/qiuchao/wechat-cli/daemon/storage"
+	"github.com/qiuchao/wechat-cli/daemon/wechat"
 )
 
 type Handler struct {
@@ -105,6 +106,18 @@ func (h *Handler) HandleRequest(client *Client, req *Request) *Response {
 		return h.handleNotificationSet(req)
 	case "message.batch_send":
 		return h.handleBatchSend(req)
+	case "message.send_emoticon":
+		return h.handleSendEmoticon(req)
+	case "contact.save_avatar":
+		return h.handleSaveAvatar(req)
+	case "group.create":
+		return h.handleGroupCreate(req)
+	case "contact.pin":
+		return h.handleContactPin(req)
+	case "emoji.list":
+		return h.handleEmojiList(req)
+	case "session.dump":
+		return h.handleSessionDump(req)
 	default:
 		return NewErrorResponse(req.ID, -32601, fmt.Sprintf("Method not found: %s", req.Method))
 	}
@@ -347,13 +360,6 @@ func (h *Handler) handleSendText(req *Request, client *Client) *Response {
 		replyToID = &params.ReplyToID
 	}
 
-	// In real mode, send via WeChat protocol
-	if !h.cfg.Testing.Enabled {
-		if err := h.accountMgr.SendText(params.AccountID, params.ConversationID, params.Content); err != nil {
-			return NewErrorResponse(req.ID, -32000, "Send text via WeChat failed: "+err.Error())
-		}
-	}
-
 	senderID := "mock_self"
 	senderName := "我"
 	if !h.cfg.Testing.Enabled {
@@ -372,6 +378,14 @@ func (h *Handler) handleSendText(req *Request, client *Client) *Response {
 	}
 
 	msgID, _ := result.LastInsertId()
+
+	// In real mode, send via WeChat protocol and store for revocation
+	if !h.cfg.Testing.Enabled {
+		if err := h.accountMgr.SendTextAndStore(params.AccountID, params.ConversationID, params.Content, msgID); err != nil {
+			_, _ = accDB.Exec(`UPDATE messages SET send_status = 'failed' WHERE id = ?`, msgID)
+			return NewErrorResponse(req.ID, -32000, "Send text via WeChat failed: "+err.Error())
+		}
+	}
 
 	// 确保会话记录存在（对没有聊天记录的新好友，从 contacts 表读取名字创建会话）
 	var existingCount int
@@ -485,6 +499,13 @@ func (h *Handler) handleRevokeMessage(req *Request) *Response {
 	_, _ = accDB.Exec(`INSERT OR IGNORE INTO messages_fts(messages_fts, rowid, content) VALUES('delete', ?, ?)`, params.MessageID, originalContent)
 	_, _ = accDB.Exec(`INSERT OR IGNORE INTO messages_fts(rowid, content) VALUES (?, '')`, params.MessageID)
 
+	// Real openwechat: attempt to revoke on WeChat server
+	if !h.accountMgr.IsTestMode() {
+		if err := h.accountMgr.RevokeMessage(params.AccountID, params.MessageID); err != nil {
+			logger.Debug("Real revoke failed (may be too old)", "msg_id", params.MessageID, "err", err)
+		}
+	}
+
 	logger.Debug("Message revoked", "account", params.AccountID, "msg_id", params.MessageID)
 	return NewResponse(req.ID, map[string]interface{}{})
 }
@@ -503,8 +524,11 @@ func (h *Handler) handleMessageSearch(req *Request) *Response {
 	if err := json.Unmarshal(req.Params, &params); err != nil {
 		return NewErrorResponse(req.ID, -32602, "Invalid params: "+err.Error())
 	}
-	if params.AccountID == "" || params.Query == "" {
-		return NewErrorResponse(req.ID, -32602, "account_id and query are required")
+	if params.AccountID == "" {
+		return NewErrorResponse(req.ID, -32602, "account_id is required")
+	}
+	if params.Query == "" && params.MsgType == "" && params.DateFrom == "" && params.DateTo == "" && params.SenderID == "" && params.ConversationID == "" {
+		return NewErrorResponse(req.ID, -32602, "at least one filter (query, msg_type, date_from, sender_id, conversation_id) is required")
 	}
 	if params.Limit <= 0 || params.Limit > 200 {
 		params.Limit = 50
@@ -515,11 +539,6 @@ func (h *Handler) handleMessageSearch(req *Request) *Response {
 		return NewErrorResponse(req.ID, -32000, "Database error: "+err.Error())
 	}
 
-	// 检测 FTS5 是否可用
-	var ftsCount int
-	_ = accDB.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='messages_fts'`).Scan(&ftsCount)
-	useFTS := ftsCount > 0
-
 	selectCols := `m.id, m.conversation_id, m.sender_id, m.sender_name, m.msg_type,
 	               COALESCE(m.content,''), m.is_from_self, m.is_revoked, m.created_at`
 
@@ -528,34 +547,46 @@ func (h *Handler) handleMessageSearch(req *Request) *Response {
 		args   []interface{}
 	)
 
-	if useFTS {
-		// FTS5 精确全文搜索
-		if params.ConversationID != "" {
-			sqlStr = fmt.Sprintf(
-				`SELECT %s FROM messages_fts f
-				 JOIN messages m ON m.id = f.rowid
-				 WHERE f.content MATCH ? AND m.conversation_id = ?`, selectCols)
-			args = []interface{}{params.Query, params.ConversationID}
+	if params.Query != "" {
+		// 检测 FTS5 是否可用
+		var ftsCount int
+		_ = accDB.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='messages_fts'`).Scan(&ftsCount)
+		useFTS := ftsCount > 0
+
+		if useFTS {
+			if params.ConversationID != "" {
+				sqlStr = fmt.Sprintf(
+					`SELECT %s FROM messages_fts f
+					 JOIN messages m ON m.id = f.rowid
+					 WHERE f.content MATCH ? AND m.conversation_id = ?`, selectCols)
+				args = []interface{}{params.Query, params.ConversationID}
+			} else {
+				sqlStr = fmt.Sprintf(
+					`SELECT %s FROM messages_fts f
+					 JOIN messages m ON m.id = f.rowid
+					 WHERE f.content MATCH ?`, selectCols)
+				args = []interface{}{params.Query}
+			}
 		} else {
-			sqlStr = fmt.Sprintf(
-				`SELECT %s FROM messages_fts f
-				 JOIN messages m ON m.id = f.rowid
-				 WHERE f.content MATCH ?`, selectCols)
-			args = []interface{}{params.Query}
+			likeQuery := "%" + strings.ReplaceAll(params.Query, "%", "\\%") + "%"
+			if params.ConversationID != "" {
+				sqlStr = fmt.Sprintf(
+					`SELECT %s FROM messages m
+					 WHERE m.content LIKE ? ESCAPE '\' AND m.conversation_id = ?`, selectCols)
+				args = []interface{}{likeQuery, params.ConversationID}
+			} else {
+				sqlStr = fmt.Sprintf(
+					`SELECT %s FROM messages m
+					 WHERE m.content LIKE ? ESCAPE '\'`, selectCols)
+				args = []interface{}{likeQuery}
+			}
 		}
 	} else {
-		// FTS5 不可用，fallback 到 LIKE 全表扫描
-		likeQuery := "%" + strings.ReplaceAll(params.Query, "%", "\\%") + "%"
+		// No text query — use filter-only mode
+		sqlStr = fmt.Sprintf(`SELECT %s FROM messages m WHERE 1=1`, selectCols)
 		if params.ConversationID != "" {
-			sqlStr = fmt.Sprintf(
-				`SELECT %s FROM messages m
-				 WHERE m.content LIKE ? ESCAPE '\' AND m.conversation_id = ?`, selectCols)
-			args = []interface{}{likeQuery, params.ConversationID}
-		} else {
-			sqlStr = fmt.Sprintf(
-				`SELECT %s FROM messages m
-				 WHERE m.content LIKE ? ESCAPE '\'`, selectCols)
-			args = []interface{}{likeQuery}
+			sqlStr += " AND m.conversation_id = ?"
+			args = append(args, params.ConversationID)
 		}
 	}
 
@@ -640,6 +671,12 @@ func (h *Handler) handleMarkRead(req *Request) *Response {
 		`UPDATE conversations SET unread_count = 0 WHERE id = ?`,
 		params.ConversationID,
 	)
+
+	// Real openwechat: mark as read on WeChat server
+	if !h.accountMgr.IsTestMode() {
+		h.accountMgr.MarkAsRead(params.AccountID, params.ConversationID)
+	}
+
 	return NewResponse(req.ID, map[string]interface{}{})
 }
 
@@ -941,13 +978,20 @@ func (h *Handler) handleContactSetRemark(req *Request) *Response {
 		`UPDATE contacts SET remark_name = ? WHERE id = ?`,
 		params.Remark, params.ContactID,
 	)
-	// 同步更新会话显示名（如果有的话）
 	if params.Remark != "" {
 		_, _ = accDB.Exec(
 			`UPDATE conversations SET display_name = ? WHERE id = ? AND type = 'private'`,
 			params.Remark, params.ContactID,
 		)
 	}
+
+	// Real openwechat: sync remark name to WeChat server
+	if !h.accountMgr.IsTestMode() {
+		if err := h.accountMgr.SetRemarkName(params.AccountID, params.ContactID, params.Remark); err != nil {
+			logger.Warn("Failed to set remark via openwechat", "err", err)
+		}
+	}
+
 	logger.Debug("Contact remark set", "contact", params.ContactID, "remark", params.Remark)
 	return NewResponse(req.ID, map[string]interface{}{"ok": true})
 }
@@ -1742,6 +1786,127 @@ func (h *Handler) handleGroupInvite(req *Request) *Response {
 	}
 	if err := h.accountMgr.InviteToGroup(params.AccountID, params.GroupID, params.FriendIDs); err != nil {
 		return NewErrorResponse(req.ID, -32000, "Invite failed: "+err.Error())
+	}
+	return NewResponse(req.ID, map[string]interface{}{"ok": true})
+}
+
+func (h *Handler) handleSendEmoticon(req *Request) *Response {
+	var params struct {
+		AccountID      string `json:"account_id"`
+		ConversationID string `json:"conversation_id"`
+		MD5            string `json:"md5"`
+		Path           string `json:"path"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return NewErrorResponse(req.ID, -32602, "Invalid params: "+err.Error())
+	}
+	if params.AccountID == "" || params.ConversationID == "" {
+		return NewErrorResponse(req.ID, -32602, "account_id and conversation_id required")
+	}
+	if params.MD5 == "" && params.Path == "" {
+		return NewErrorResponse(req.ID, -32602, "md5 or path required")
+	}
+	if err := h.accountMgr.SendEmoticon(params.AccountID, params.ConversationID, params.MD5, params.Path); err != nil {
+		return NewErrorResponse(req.ID, -32000, "Send emoticon failed: "+err.Error())
+	}
+	return NewResponse(req.ID, map[string]interface{}{"ok": true})
+}
+
+func (h *Handler) handleSaveAvatar(req *Request) *Response {
+	var params struct {
+		AccountID string `json:"account_id"`
+		ContactID string `json:"contact_id"`
+		SavePath  string `json:"save_path"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return NewErrorResponse(req.ID, -32602, "Invalid params: "+err.Error())
+	}
+	if params.AccountID == "" || params.ContactID == "" || params.SavePath == "" {
+		return NewErrorResponse(req.ID, -32602, "account_id, contact_id, save_path required")
+	}
+	if err := h.accountMgr.SaveAvatar(params.AccountID, params.ContactID, params.SavePath); err != nil {
+		return NewErrorResponse(req.ID, -32000, "Save avatar failed: "+err.Error())
+	}
+	// Update avatar_url in DB
+	accDB, err := h.db.AccountDB(params.AccountID)
+	if err == nil {
+		_, _ = accDB.Exec(`UPDATE contacts SET avatar_url = ? WHERE id = ?`, params.SavePath, params.ContactID)
+	}
+	return NewResponse(req.ID, map[string]interface{}{"path": params.SavePath})
+}
+
+func (h *Handler) handleGroupCreate(req *Request) *Response {
+	var params struct {
+		AccountID       string   `json:"account_id"`
+		Topic           string   `json:"topic"`
+		FriendUsernames []string `json:"friend_usernames"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return NewErrorResponse(req.ID, -32602, "Invalid params: "+err.Error())
+	}
+	if params.AccountID == "" || len(params.FriendUsernames) < 2 {
+		return NewErrorResponse(req.ID, -32602, "account_id and at least 2 friend_usernames required")
+	}
+	groupUsername, err := h.accountMgr.CreateGroup(params.AccountID, params.Topic, params.FriendUsernames)
+	if err != nil {
+		return NewErrorResponse(req.ID, -32000, "Create group failed: "+err.Error())
+	}
+	return NewResponse(req.ID, map[string]interface{}{"group_username": groupUsername})
+}
+
+func (h *Handler) handleContactPin(req *Request) *Response {
+	var params struct {
+		AccountID string `json:"account_id"`
+		ContactID string `json:"contact_id"`
+		Pin       bool   `json:"pin"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return NewErrorResponse(req.ID, -32602, "Invalid params: "+err.Error())
+	}
+	if params.AccountID == "" || params.ContactID == "" {
+		return NewErrorResponse(req.ID, -32602, "account_id and contact_id required")
+	}
+	if !h.accountMgr.IsTestMode() {
+		if err := h.accountMgr.PinContact(params.AccountID, params.ContactID, params.Pin); err != nil {
+			logger.Warn("Failed to pin contact via openwechat", "err", err)
+		}
+	}
+	// Also update local DB
+	accDB, err := h.db.AccountDB(params.AccountID)
+	if err == nil {
+		pinVal := 0
+		if params.Pin {
+			pinVal = 1
+		}
+		_, _ = accDB.Exec(`UPDATE conversations SET is_pinned = ? WHERE id = ?`, pinVal, params.ContactID)
+	}
+	return NewResponse(req.ID, map[string]interface{}{"ok": true})
+}
+
+func (h *Handler) handleEmojiList(req *Request) *Response {
+	names := wechat.ListEmojiNames()
+	emojis := make([]map[string]string, 0, len(names))
+	for _, n := range names {
+		emojis = append(emojis, map[string]string{
+			"name": n,
+			"text": wechat.GetEmojiText(n),
+		})
+	}
+	return NewResponse(req.ID, map[string]interface{}{"emojis": emojis})
+}
+
+func (h *Handler) handleSessionDump(req *Request) *Response {
+	var params struct {
+		AccountID string `json:"account_id"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return NewErrorResponse(req.ID, -32602, "Invalid params: "+err.Error())
+	}
+	if params.AccountID == "" {
+		return NewErrorResponse(req.ID, -32602, "account_id required")
+	}
+	if err := h.accountMgr.DumpHotReloadStorage(params.AccountID); err != nil {
+		return NewErrorResponse(req.ID, -32000, "Dump session failed: "+err.Error())
 	}
 	return NewResponse(req.ID, map[string]interface{}{"ok": true})
 }

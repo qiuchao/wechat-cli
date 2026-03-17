@@ -1379,6 +1379,49 @@ async fn execute_command(
         "pick" | "picker" => {
             do_file_picker(app);
         }
+        // /emoji [name] - send emoji text or list emojis
+        "emoji" => {
+            if let (Some(c), Some(aid)) = (conn, app.account_id.as_deref()) {
+                if arg.is_empty() {
+                    if let Ok(resp) = c.send_request("emoji.list", serde_json::json!({"account_id": aid})).await {
+                        if let Some(emojis) = resp.get("emojis").and_then(|e| e.as_array()) {
+                            let names: Vec<String> = emojis.iter().filter_map(|e| {
+                                e.get("name").and_then(|n| n.as_str()).map(|s| s.to_string())
+                            }).collect();
+                            app.status_message = format!("可用表情: {}", names.join(", "));
+                        }
+                    }
+                } else if let Some(cid) = app.current_conversation_id.clone() {
+                    if let Ok(resp) = c.send_request("emoji.list", serde_json::json!({"account_id": aid})).await {
+                        if let Some(emojis) = resp.get("emojis").and_then(|e| e.as_array()) {
+                            let found = emojis.iter().find(|e| {
+                                e.get("name").and_then(|n| n.as_str()).map(|s| s.eq_ignore_ascii_case(arg)).unwrap_or(false)
+                            });
+                            if let Some(emoji) = found {
+                                if let Some(text) = emoji.get("text").and_then(|t| t.as_str()) {
+                                    let _ = c.send_request("message.send_text", serde_json::json!({
+                                        "account_id": aid,
+                                        "conversation_id": cid,
+                                        "content": text
+                                    })).await;
+                                    app.status_message = format!("已发送表情: {}", arg);
+                                }
+                            } else {
+                                app.status_message = format!("未找到表情: {}", arg);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // /creategroup <topic> - create a new group
+        "creategroup" => {
+            if arg.is_empty() {
+                app.status_message = "用法: /creategroup <群名>".to_string();
+            } else {
+                app.status_message = format!("创建群聊需通过API: group.create topic={}", arg);
+            }
+        }
         _ => {
             // 未知命令：把整个输入当搜索词进行全局搜索
             let query = if arg.is_empty() {
@@ -1460,6 +1503,8 @@ async fn do_send_file(
                 reply_to_id: 0,
                 reply_to_content: String::new(),
                 reply_to_sender: String::new(),
+                extra_data: String::new(),
+                is_at: false,
                 send_status: Some(SendStatus::Sent),
             };
             app.messages.push(placeholder);
@@ -1804,6 +1849,8 @@ async fn do_forward(app: &mut App, conn: Option<&DaemonConnection>) {
                         reply_to_id: 0,
                         reply_to_content: String::new(),
                         reply_to_sender: String::new(),
+                        extra_data: String::new(),
+                        is_at: false,
                         send_status: Some(SendStatus::Sent),
                     });
                     app.message_scroll = MSG_SCROLL_BOTTOM;
@@ -2465,6 +2512,8 @@ async fn send_message(app: &mut App, conn: Option<&DaemonConnection>, content: &
         reply_to_id,
         reply_to_content,
         reply_to_sender,
+        extra_data: String::new(),
+        is_at: false,
         send_status: Some(SendStatus::Sending),
     };
     app.messages.push(temp_msg);

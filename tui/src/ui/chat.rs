@@ -592,8 +592,8 @@ fn build_message_lines<'a>(
         // 记录该消息在 lines 中的起始行号
         start_lines.push(lines.len());
 
-        // 系统消息/拍一拍：居中单行展示
-        if matches!(msg.msg_type.as_str(), "system" | "tickle") {
+        // 系统消息/拍一拍/群改名/语音通话：居中单行展示
+        if matches!(msg.msg_type.as_str(), "system" | "tickle" | "group_rename" | "voip") {
             let text = format!("─ {} ─", msg.content);
             let style = Style::default().fg(theme.dim).add_modifier(Modifier::ITALIC);
             let sel_style = if is_selected {
@@ -648,7 +648,7 @@ fn build_message_lines<'a>(
         let bg_style = Style::default().bg(header_bg);
 
         // 把 spans 组成的行填满 w 列后 push，确保背景色覆盖整行
-        let mut push_full = |lines: &mut Vec<Line<'a>>, mut spans: Vec<Span<'a>>, used_w: usize| {
+        let push_full = |lines: &mut Vec<Line<'a>>, mut spans: Vec<Span<'a>>, used_w: usize| {
             let fill = w.saturating_sub(used_w);
             if fill > 0 {
                 spans.push(Span::styled(" ".repeat(fill), bg_style));
@@ -670,17 +670,28 @@ fn build_message_lines<'a>(
             theme.title
         };
 
-        // 标题行：指示符(2) + 名字 + 填充 + 时间 + 状态，实际宽度精确计算
+        // @标记
+        let at_badge = if msg.is_at_me() { " [@]" } else { "" };
+        let at_badge_w = UnicodeWidthStr::width(at_badge);
+
+        // 标题行：指示符(2) + 名字 + @标记 + 填充 + 时间 + 状态
         let actual_time_w = UnicodeWidthStr::width(time.as_str()) + status_icon.len();
-        let actual_pad = w.saturating_sub(2 + name_w + actual_time_w);
-        let header_used = 2 + name_w + actual_pad + actual_time_w;
-        push_full(&mut lines, vec![
+        let actual_pad = w.saturating_sub(2 + name_w + at_badge_w + actual_time_w);
+        let header_used = 2 + name_w + at_badge_w + actual_pad + actual_time_w;
+        let mut header_spans = vec![
             Span::styled(indicator, Style::default().fg(indicator_color).bg(header_bg)),
             Span::styled(name, Style::default().fg(name_color).bg(header_bg).add_modifier(Modifier::BOLD)),
-            Span::styled(" ".repeat(actual_pad), bg_style),
-            Span::styled(time, Style::default().fg(theme.timestamp).bg(header_bg)),
-            Span::styled(status_icon.to_string(), Style::default().fg(status_color).bg(header_bg)),
-        ], header_used);
+        ];
+        if !at_badge.is_empty() {
+            header_spans.push(Span::styled(
+                at_badge.to_string(),
+                Style::default().fg(Color::Rgb(250, 179, 135)).bg(header_bg).add_modifier(Modifier::BOLD),
+            ));
+        }
+        header_spans.push(Span::styled(" ".repeat(actual_pad), bg_style));
+        header_spans.push(Span::styled(time, Style::default().fg(theme.timestamp).bg(header_bg)));
+        header_spans.push(Span::styled(status_icon.to_string(), Style::default().fg(status_color).bg(header_bg)));
+        push_full(&mut lines, header_spans, header_used);
 
         // 引用块
         if msg.reply_to_id > 0 {
@@ -735,6 +746,11 @@ fn build_message_lines<'a>(
                 "redpacket" => "  [🧧红包]",
                 "transfer" => "  [💰转账]",
                 "tickle" => "  [拍一拍]",
+                "article" => "  [📄文章]",
+                "voip" => "  [📞通话]",
+                "group_rename" => "  [群改名]",
+                "friend_add" => "  [👤好友请求]",
+                "recalled" => "  [撤回了一条消息]",
                 _ => "  [消息]",
             };
             let hint_w = UnicodeWidthStr::width(type_hint);

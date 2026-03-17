@@ -2,6 +2,7 @@ package account
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -38,6 +39,7 @@ type AccountContext struct {
 	RealBot   *wechat.RealBot
 	simulator *testmode.MessageSimulator
 	downloader *wechat.MediaDownloader
+	lastMsgPerConv map[string]*openwechat.Message
 }
 
 type Manager struct {
@@ -513,6 +515,25 @@ func (m *Manager) syncContactsAndGroups(realBot *wechat.RealBot, accountID strin
 		}
 		logger.Info("Groups synced", "account", accountID, "count", len(groups))
 	}
+
+	// Sync official accounts (公众号)
+	self := realBot.GetSelf()
+	if self == nil {
+		return
+	}
+	mps, err := self.Mps()
+	if err != nil {
+		logger.Warn("Failed to sync official accounts", "account", accountID, "err", err)
+	} else {
+		for _, mp := range mps {
+			_, _ = accDB.Exec(
+				`INSERT OR REPLACE INTO contacts (id, username, nickname, remark_name, avatar_url, type, updated_at)
+				 VALUES (?, ?, ?, ?, ?, 'official', ?)`,
+				mp.UserName, mp.UserName, mp.NickName, mp.NickName, mp.HeadImgUrl, now,
+			)
+		}
+		logger.Info("Official accounts synced", "account", accountID, "count", len(mps))
+	}
 }
 
 func (m *Manager) handleRealMessage(accountID string, accDB *sql.DB, msg *wechat.WeChatMessage, server BroadcastServer) {
@@ -530,10 +551,17 @@ func (m *Manager) handleRealMessage(accountID string, accDB *sql.DB, msg *wechat
 	msgType := string(msg.MsgType)
 	content := msg.Content
 
+	var extraDataStr string
+	if len(msg.ExtraData) > 0 {
+		if edBytes, err := json.Marshal(msg.ExtraData); err == nil {
+			extraDataStr = string(edBytes)
+		}
+	}
+
 	result, err := accDB.Exec(
-		`INSERT INTO messages (conversation_id, sender_id, sender_name, msg_type, content, is_from_self, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		conversationID, msg.SenderID, msg.SenderNickname, msgType, content,
+		`INSERT INTO messages (conversation_id, sender_id, sender_name, msg_type, content, extra_data, is_from_self, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		conversationID, msg.SenderID, msg.SenderNickname, msgType, content, extraDataStr,
 		boolToInt(msg.IsSelf), now,
 	)
 	if err != nil {
@@ -564,6 +592,26 @@ func (m *Manager) handleRealMessage(accountID string, accDB *sql.DB, msg *wechat
 		displayContent = "[表情]"
 	case wechat.MsgTypeTickle:
 		displayContent = content
+	case wechat.MsgTypeRecalled:
+		displayContent = "[撤回了一条消息]"
+	case wechat.MsgTypeArticle:
+		displayContent = "[文章]"
+		if msg.ExtraData != nil {
+			if t := msg.ExtraData["article_title"]; t != "" {
+				displayContent = "[文章] " + t
+			}
+		}
+	case wechat.MsgTypeVoipInvite:
+		displayContent = "[语音/视频通话]"
+	case wechat.MsgTypeGroupRename:
+		displayContent = content
+	case wechat.MsgTypeFriendAdd:
+		displayContent = "[好友请求]"
+		if msg.ExtraData != nil {
+			if c := msg.ExtraData["verify_content"]; c != "" {
+				displayContent = "[好友请求] " + c
+			}
+		}
 	}
 
 	if !msg.IsSelf {
@@ -576,6 +624,33 @@ func (m *Manager) handleRealMessage(accountID string, accDB *sql.DB, msg *wechat
 			`UPDATE conversations SET last_message = ?, last_message_at = ?, updated_at = ? WHERE id = ?`,
 			displayContent, now, now, conversationID,
 		)
+	}
+
+	// Store last raw message per conversation for AsRead
+	if msg.RawMsg != nil {
+		m.mu.RLock()
+		accCtx, accOk := m.accounts[accountID]
+		m.mu.RUnlock()
+		if accOk {
+			if accCtx.lastMsgPerConv == nil {
+				accCtx.lastMsgPerConv = make(map[string]*openwechat.Message)
+			}
+			accCtx.lastMsgPerConv[conversationID] = msg.RawMsg
+		}
+	}
+
+	// Handle recalled messages: mark original as revoked
+	if msg.MsgType == wechat.MsgTypeRecalled && msg.RawMsg != nil {
+		if revokeMsg, err := msg.RawMsg.RevokeMsg(); err == nil && revokeMsg != nil {
+			revokedMsgID := revokeMsg.RevokeMsg.MsgId
+			if revokedMsgID > 0 {
+				_, _ = accDB.Exec(
+					`UPDATE messages SET is_revoked = 1, original_content = content WHERE conversation_id = ? AND is_revoked = 0 ORDER BY id DESC LIMIT 1`,
+					conversationID,
+				)
+			}
+			logger.Info("Message recalled", "conversation", conversationID, "revoked_msg_id", revokedMsgID, "replace_msg", revokeMsg.RevokeMsg.ReplaceMsg)
+		}
 	}
 
 	// Auto-download media
@@ -612,7 +687,9 @@ func (m *Manager) handleRealMessage(accountID string, accDB *sql.DB, msg *wechat
 				"sender_name":     msg.SenderNickname,
 				"msg_type":        msgType,
 				"content":         content,
+				"extra_data":      extraDataStr,
 				"is_from_self":    msg.IsSelf,
+				"is_at":           msg.IsAt,
 				"created_at":      now,
 			},
 		})
@@ -902,7 +979,26 @@ func (m *Manager) SendText(accountID, conversationID, text string) error {
 	if ctx.RealBot == nil {
 		return nil
 	}
-	return ctx.RealBot.SendTextByUsername(conversationID, text)
+	_, err := ctx.RealBot.SendTextByUsername(conversationID, text)
+	return err
+}
+
+// SendTextAndStore sends text and stores the SentMessage for revocation.
+func (m *Manager) SendTextAndStore(accountID, conversationID, text string, dbMsgID int64) error {
+	m.mu.RLock()
+	ctx, ok := m.accounts[accountID]
+	m.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("account not found: %s", accountID)
+	}
+	if ctx.RealBot == nil {
+		return nil
+	}
+	sentMsg, err := ctx.RealBot.SendTextByUsername(conversationID, text)
+	if err == nil && sentMsg != nil {
+		ctx.RealBot.StoreSentMessage(dbMsgID, sentMsg)
+	}
+	return err
 }
 
 // SendImage sends an image via real WeChat bot.
@@ -916,7 +1012,8 @@ func (m *Manager) SendImage(accountID, conversationID, imagePath string) error {
 	if ctx.RealBot == nil {
 		return nil
 	}
-	return ctx.RealBot.SendImageByUsername(conversationID, imagePath)
+	_, err := ctx.RealBot.SendImageByUsername(conversationID, imagePath)
+	return err
 }
 
 // SendFile sends a file via real WeChat bot.
@@ -930,7 +1027,8 @@ func (m *Manager) SendFile(accountID, conversationID, filePath string) error {
 	if ctx.RealBot == nil {
 		return nil
 	}
-	return ctx.RealBot.SendFileByUsername(conversationID, filePath)
+	_, err := ctx.RealBot.SendFileByUsername(conversationID, filePath)
+	return err
 }
 
 func (m *Manager) SendVideo(accountID, conversationID, videoPath string) error {
@@ -943,7 +1041,8 @@ func (m *Manager) SendVideo(accountID, conversationID, videoPath string) error {
 	if ctx.RealBot == nil {
 		return nil
 	}
-	return ctx.RealBot.SendVideoByUsername(conversationID, videoPath)
+	_, err := ctx.RealBot.SendVideoByUsername(conversationID, videoPath)
+	return err
 }
 
 func (m *Manager) AgreeFriendRequest(accountID, fromID string) error {
@@ -980,4 +1079,122 @@ func (m *Manager) FileHelperID(accountID string) string {
 		return "filehelper"
 	}
 	return ctx.RealBot.FileHelper()
+}
+
+// RevokeMessage revokes a message via openwechat.
+func (m *Manager) RevokeMessage(accountID string, dbMsgID int64) error {
+	m.mu.RLock()
+	ctx, ok := m.accounts[accountID]
+	m.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("account not found: %s", accountID)
+	}
+	if ctx.RealBot == nil {
+		return nil
+	}
+	return ctx.RealBot.RevokeMessage(dbMsgID)
+}
+
+// MarkAsRead marks the last message in a conversation as read via openwechat.
+func (m *Manager) MarkAsRead(accountID, conversationID string) {
+	m.mu.RLock()
+	ctx, ok := m.accounts[accountID]
+	m.mu.RUnlock()
+	if !ok || ctx.RealBot == nil {
+		return
+	}
+	if ctx.lastMsgPerConv == nil {
+		return
+	}
+	rawMsg, exists := ctx.lastMsgPerConv[conversationID]
+	if !exists || rawMsg == nil {
+		return
+	}
+	if err := rawMsg.AsRead(); err != nil {
+		logger.Debug("Failed to mark as read via openwechat", "conversation", conversationID, "err", err)
+	}
+}
+
+// SetRemarkName sets a friend's remark name via openwechat.
+func (m *Manager) SetRemarkName(accountID, friendUsername, remark string) error {
+	m.mu.RLock()
+	ctx, ok := m.accounts[accountID]
+	m.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("account not found: %s", accountID)
+	}
+	if ctx.RealBot == nil {
+		return nil
+	}
+	return ctx.RealBot.SetRemarkName(friendUsername, remark)
+}
+
+// SendEmoticon sends an emoticon via openwechat.
+func (m *Manager) SendEmoticon(accountID, conversationID, md5, filePath string) error {
+	m.mu.RLock()
+	ctx, ok := m.accounts[accountID]
+	m.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("account not found: %s", accountID)
+	}
+	if ctx.RealBot == nil {
+		return nil
+	}
+	return ctx.RealBot.SendEmoticonByUsername(conversationID, md5, filePath)
+}
+
+// SaveAvatar downloads a contact's avatar.
+func (m *Manager) SaveAvatar(accountID, contactUsername, savePath string) error {
+	m.mu.RLock()
+	ctx, ok := m.accounts[accountID]
+	m.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("account not found: %s", accountID)
+	}
+	if ctx.RealBot == nil {
+		return nil
+	}
+	return ctx.RealBot.SaveAvatar(contactUsername, savePath)
+}
+
+// CreateGroup creates a new WeChat group.
+func (m *Manager) CreateGroup(accountID, topic string, friendUsernames []string) (string, error) {
+	m.mu.RLock()
+	ctx, ok := m.accounts[accountID]
+	m.mu.RUnlock()
+	if !ok {
+		return "", fmt.Errorf("account not found: %s", accountID)
+	}
+	if ctx.RealBot == nil {
+		return "", fmt.Errorf("not in real mode")
+	}
+	return ctx.RealBot.CreateGroup(topic, friendUsernames)
+}
+
+// PinContact pins or unpins a contact on the WeChat server.
+func (m *Manager) PinContact(accountID, username string, pin bool) error {
+	m.mu.RLock()
+	ctx, ok := m.accounts[accountID]
+	m.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("account not found: %s", accountID)
+	}
+	if ctx.RealBot == nil {
+		return nil
+	}
+	return ctx.RealBot.PinUser(username, pin)
+}
+
+// DumpHotReloadStorage saves hot reload session data for an account.
+func (m *Manager) DumpHotReloadStorage(accountID string) error {
+	m.mu.RLock()
+	ctx, ok := m.accounts[accountID]
+	m.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("account not found: %s", accountID)
+	}
+	if ctx.RealBot == nil {
+		return nil
+	}
+	return ctx.RealBot.DumpHotReloadStorage()
 }

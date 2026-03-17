@@ -2,6 +2,7 @@ package wechat
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -21,6 +22,8 @@ type RealBot struct {
 	storage openwechat.HotReloadStorage
 
 	pendingFriendRequests map[string]*openwechat.Message
+	sentMessages          map[int64]*openwechat.SentMessage
+	sentMsgMu             sync.Mutex
 
 	OnQrCode    func(qrcodeURL string)
 	OnScanned   func()
@@ -42,8 +45,10 @@ type WeChatMessage struct {
 	GroupID        string
 	GroupName      string
 	IsSelf         bool
+	IsAt           bool
 	MsgType        MsgType
 	RawMsg         *openwechat.Message
+	ExtraData      map[string]string
 }
 
 type MsgType string
@@ -60,13 +65,19 @@ const (
 	MsgTypeCard     MsgType = "card"
 	MsgTypeRedPacket MsgType = "redpacket"
 	MsgTypeTransfer MsgType = "transfer"
-	MsgTypeEmoticon MsgType = "emoticon"
+	MsgTypeEmoticon     MsgType = "emoticon"
+	MsgTypeRecalled     MsgType = "recalled"
+	MsgTypeArticle      MsgType = "article"
+	MsgTypeVoipInvite   MsgType = "voip"
+	MsgTypeGroupRename  MsgType = "group_rename"
+	MsgTypeFriendAdd    MsgType = "friend_add"
 )
 
 func NewRealBot(cfg *config.Config) *RealBot {
 	return &RealBot{
 		cfg:                   cfg,
 		pendingFriendRequests: make(map[string]*openwechat.Message),
+		sentMessages:          make(map[int64]*openwechat.SentMessage),
 	}
 }
 
@@ -233,13 +244,13 @@ func (b *RealBot) Groups() (openwechat.Groups, error) {
 }
 
 // SendTextByUsername sends a text message to any user/group by UserName using low-level API.
-func (b *RealBot) SendTextByUsername(toUsername, text string) error {
+func (b *RealBot) SendTextByUsername(toUsername, text string) (*openwechat.SentMessage, error) {
 	b.mu.RLock()
 	bot := b.bot
 	self := b.self
 	b.mu.RUnlock()
 	if bot == nil || self == nil {
-		return fmt.Errorf("not logged in")
+		return nil, fmt.Errorf("not logged in")
 	}
 	msg := openwechat.NewTextSendMessage(text, self.UserName, toUsername)
 	opt := &openwechat.CallerWebWxSendMsgOptions{
@@ -247,22 +258,21 @@ func (b *RealBot) SendTextByUsername(toUsername, text string) error {
 		BaseRequest: bot.Storage.Request,
 		Message:     msg,
 	}
-	_, err := bot.Caller.WebWxSendMsg(bot.Context(), opt)
-	return err
+	return bot.Caller.WebWxSendMsg(bot.Context(), opt)
 }
 
 // SendImageByUsername sends an image to any user/group by UserName.
-func (b *RealBot) SendImageByUsername(toUsername, imagePath string) error {
+func (b *RealBot) SendImageByUsername(toUsername, imagePath string) (*openwechat.SentMessage, error) {
 	b.mu.RLock()
 	bot := b.bot
 	self := b.self
 	b.mu.RUnlock()
 	if bot == nil || self == nil {
-		return fmt.Errorf("not logged in")
+		return nil, fmt.Errorf("not logged in")
 	}
 	f, err := os.Open(imagePath)
 	if err != nil {
-		return fmt.Errorf("open image: %w", err)
+		return nil, fmt.Errorf("open image: %w", err)
 	}
 	defer f.Close()
 
@@ -272,22 +282,21 @@ func (b *RealBot) SendImageByUsername(toUsername, imagePath string) error {
 		FromUserName: self.UserName,
 		ToUserName:   toUsername,
 	}
-	_, err = bot.Caller.WebWxSendImageMsg(bot.Context(), f, opt)
-	return err
+	return bot.Caller.WebWxSendImageMsg(bot.Context(), f, opt)
 }
 
 // SendFileByUsername sends a file to any user/group by UserName.
-func (b *RealBot) SendFileByUsername(toUsername, filePath string) error {
+func (b *RealBot) SendFileByUsername(toUsername, filePath string) (*openwechat.SentMessage, error) {
 	b.mu.RLock()
 	bot := b.bot
 	self := b.self
 	b.mu.RUnlock()
 	if bot == nil || self == nil {
-		return fmt.Errorf("not logged in")
+		return nil, fmt.Errorf("not logged in")
 	}
 	f, err := os.Open(filePath)
 	if err != nil {
-		return fmt.Errorf("open file: %w", err)
+		return nil, fmt.Errorf("open file: %w", err)
 	}
 	defer f.Close()
 
@@ -297,8 +306,7 @@ func (b *RealBot) SendFileByUsername(toUsername, filePath string) error {
 		FromUserName: self.UserName,
 		ToUserName:   toUsername,
 	}
-	_, err = bot.Caller.WebWxSendFile(bot.Context(), f, opt)
-	return err
+	return bot.Caller.WebWxSendFile(bot.Context(), f, opt)
 }
 
 func (b *RealBot) StoreFriendRequest(fromID string, msg *openwechat.Message) {
@@ -321,17 +329,17 @@ func (b *RealBot) AgreeFriendRequest(fromID string) error {
 	return err
 }
 
-func (b *RealBot) SendVideoByUsername(toUsername, videoPath string) error {
+func (b *RealBot) SendVideoByUsername(toUsername, videoPath string) (*openwechat.SentMessage, error) {
 	b.mu.RLock()
 	bot := b.bot
 	self := b.self
 	b.mu.RUnlock()
 	if bot == nil || self == nil {
-		return fmt.Errorf("not logged in")
+		return nil, fmt.Errorf("not logged in")
 	}
 	f, err := os.Open(videoPath)
 	if err != nil {
-		return fmt.Errorf("open video: %w", err)
+		return nil, fmt.Errorf("open video: %w", err)
 	}
 	defer f.Close()
 
@@ -341,8 +349,7 @@ func (b *RealBot) SendVideoByUsername(toUsername, videoPath string) error {
 		FromUserName: self.UserName,
 		ToUserName:   toUsername,
 	}
-	_, err = bot.Caller.WebWxSendVideoMsg(bot.Context(), f, opt)
-	return err
+	return bot.Caller.WebWxSendVideoMsg(bot.Context(), f, opt)
 }
 
 func (b *RealBot) InviteToGroup(groupUsername string, friendUsernames []string) error {
@@ -382,9 +389,338 @@ func (b *RealBot) InviteToGroup(groupUsername string, friendUsernames []string) 
 	return targetGroup.AddFriendsIn(toInvite...)
 }
 
+// StoreSentMessage stores a sent message for potential revocation.
+func (b *RealBot) StoreSentMessage(dbMsgID int64, sentMsg *openwechat.SentMessage) {
+	if sentMsg == nil {
+		return
+	}
+	b.sentMsgMu.Lock()
+	defer b.sentMsgMu.Unlock()
+	b.sentMessages[dbMsgID] = sentMsg
+	// Prune old entries (keep last 200)
+	if len(b.sentMessages) > 200 {
+		for k := range b.sentMessages {
+			delete(b.sentMessages, k)
+			if len(b.sentMessages) <= 150 {
+				break
+			}
+		}
+	}
+}
+
+// RevokeMessage revokes a sent message by its DB message ID.
+func (b *RealBot) RevokeMessage(dbMsgID int64) error {
+	b.sentMsgMu.Lock()
+	sentMsg, ok := b.sentMessages[dbMsgID]
+	if ok {
+		delete(b.sentMessages, dbMsgID)
+	}
+	b.sentMsgMu.Unlock()
+	if !ok || sentMsg == nil {
+		return fmt.Errorf("sent message not found or too old to revoke")
+	}
+	if !sentMsg.CanRevoke() {
+		return fmt.Errorf("message can no longer be revoked (>2 minutes)")
+	}
+	return sentMsg.Revoke()
+}
+
 // FileHelper returns the file helper contact (文件传输助手).
 func (b *RealBot) FileHelper() string {
 	return "filehelper"
+}
+
+// SetRemarkName sets a friend's remark name via openwechat.
+func (b *RealBot) SetRemarkName(friendUsername, remark string) error {
+	self := b.GetSelf()
+	if self == nil {
+		return fmt.Errorf("not logged in")
+	}
+	friends, err := self.Friends()
+	if err != nil {
+		return fmt.Errorf("get friends: %w", err)
+	}
+	for _, f := range friends {
+		if f.UserName == friendUsername {
+			return f.SetRemarkName(remark)
+		}
+	}
+	return fmt.Errorf("friend not found: %s", friendUsername)
+}
+
+// MarkAsRead marks a message as read via openwechat.
+func (b *RealBot) MarkAsRead(msg *openwechat.Message) error {
+	if msg == nil {
+		return fmt.Errorf("nil message")
+	}
+	return msg.AsRead()
+}
+
+// SaveAvatar downloads a user's avatar to the specified path.
+func (b *RealBot) SaveAvatar(username, savePath string) error {
+	self := b.GetSelf()
+	if self == nil {
+		return fmt.Errorf("not logged in")
+	}
+
+	members, err := self.Members()
+	if err != nil {
+		return fmt.Errorf("get members: %w", err)
+	}
+	for _, m := range members {
+		if m.UserName == username {
+			dir := filepath.Dir(savePath)
+			if err := os.MkdirAll(dir, 0755); err != nil {
+				return err
+			}
+			return m.SaveAvatar(savePath)
+		}
+	}
+	return fmt.Errorf("user not found: %s", username)
+}
+
+// SaveAvatarByResponse downloads avatar using GetAvatarResponse for a given username.
+func (b *RealBot) SaveAvatarByResponse(username, savePath string) error {
+	self := b.GetSelf()
+	if self == nil {
+		return fmt.Errorf("not logged in")
+	}
+	members, err := self.Members()
+	if err != nil {
+		return fmt.Errorf("get members: %w", err)
+	}
+	for _, m := range members {
+		if m.UserName == username {
+			resp, err := m.GetAvatarResponse()
+			if err != nil {
+				return err
+			}
+			defer resp.Body.Close()
+			dir := filepath.Dir(savePath)
+			if err := os.MkdirAll(dir, 0755); err != nil {
+				return err
+			}
+			f, err := os.Create(savePath)
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			_, err = io.Copy(f, resp.Body)
+			return err
+		}
+	}
+	return fmt.Errorf("user not found: %s", username)
+}
+
+// SendEmoticonByUsername sends an emoticon to a user/group.
+// md5 is the emoticon md5 hash; if empty, filePath must be provided.
+func (b *RealBot) SendEmoticonByUsername(toUsername, md5 string, filePath string) error {
+	b.mu.RLock()
+	bot := b.bot
+	self := b.self
+	b.mu.RUnlock()
+	if bot == nil || self == nil {
+		return fmt.Errorf("not logged in")
+	}
+
+	var reader io.Reader
+	if filePath != "" {
+		f, err := os.Open(filePath)
+		if err != nil {
+			return fmt.Errorf("open emoticon: %w", err)
+		}
+		defer f.Close()
+		reader = f
+	}
+
+	opt := &openwechat.CallerWebWxSendAppMsgOptions{
+		LoginInfo:    bot.Storage.LoginInfo,
+		BaseRequest:  bot.Storage.Request,
+		FromUserName: self.UserName,
+		ToUserName:   toUsername,
+	}
+	_, err := bot.Caller.WebWxSendEmoticon(bot.Context(), md5, reader, opt)
+	return err
+}
+
+// CreateGroup creates a new group with the given friends.
+func (b *RealBot) CreateGroup(topic string, friendUsernames []string) (string, error) {
+	self := b.GetSelf()
+	if self == nil {
+		return "", fmt.Errorf("not logged in")
+	}
+	friends, err := self.Friends()
+	if err != nil {
+		return "", fmt.Errorf("get friends: %w", err)
+	}
+	var toAdd []*openwechat.Friend
+	for _, f := range friends {
+		for _, un := range friendUsernames {
+			if f.UserName == un {
+				toAdd = append(toAdd, f)
+			}
+		}
+	}
+	if len(toAdd) < 2 {
+		return "", fmt.Errorf("need at least 2 friends to create a group")
+	}
+	group, err := self.CreateGroup(topic, toAdd...)
+	if err != nil {
+		return "", err
+	}
+	return group.UserName, nil
+}
+
+// PinUser pins or unpins a user/group in the WeChat server side.
+func (b *RealBot) PinUser(username string, pin bool) error {
+	self := b.GetSelf()
+	if self == nil {
+		return fmt.Errorf("not logged in")
+	}
+	members, err := self.Members()
+	if err != nil {
+		return fmt.Errorf("get members: %w", err)
+	}
+	for _, m := range members {
+		if m.UserName == username {
+			if pin {
+				return m.Pin()
+			}
+			return m.UnPin()
+		}
+	}
+	return fmt.Errorf("user not found: %s", username)
+}
+
+// DumpHotReloadStorage proactively saves hot reload session data.
+func (b *RealBot) DumpHotReloadStorage() error {
+	bot := b.GetBot()
+	if bot == nil {
+		return fmt.Errorf("not logged in")
+	}
+	return bot.DumpHotReloadStorage()
+}
+
+// ParseCardMessage parses a card (business card) message.
+func ParseCardMessage(msg *openwechat.Message) (nickname, alias, province, city, smallHeadImg string, err error) {
+	card, e := msg.Card()
+	if e != nil {
+		return "", "", "", "", "", e
+	}
+	return card.NickName, card.Alias, card.Province, card.City, card.SmallHeadImgUrl, nil
+}
+
+// FriendAddInfo holds parsed friend add request data.
+type FriendAddInfo struct {
+	FromNickName string
+	Alias        string
+	Content      string
+	Province     string
+	City         string
+	HeadImgURL   string
+}
+
+// ParseFriendAddMessage parses a friend request message.
+func ParseFriendAddMessage(msg *openwechat.Message) (*FriendAddInfo, error) {
+	fam, e := msg.FriendAddMessageContent()
+	if e != nil {
+		return nil, e
+	}
+	return &FriendAddInfo{
+		FromNickName: fam.FromNickName,
+		Alias:        fam.Alias,
+		Content:      fam.Content,
+		Province:     fam.Province,
+		City:         fam.City,
+		HeadImgURL:   fam.BigHeadImgUrl,
+	}, nil
+}
+
+// GetEmojiText returns an emoji text by name from openwechat.Emoji (all 108).
+func GetEmojiText(name string) string {
+	if text, ok := fullEmojiMap[name]; ok {
+		return text
+	}
+	return ""
+}
+
+var fullEmojiMap = map[string]string{
+	"Smile": openwechat.Emoji.Smile, "Grimace": openwechat.Emoji.Grimace,
+	"Drool": openwechat.Emoji.Drool, "Scowl": openwechat.Emoji.Scowl,
+	"CoolGuy": openwechat.Emoji.CoolGuy, "Sob": openwechat.Emoji.Sob,
+	"Shy": openwechat.Emoji.Shy, "Silent": openwechat.Emoji.Silent,
+	"Sleep": openwechat.Emoji.Sleep, "Cry": openwechat.Emoji.Cry,
+	"Awkward": openwechat.Emoji.Awkward, "Angry": openwechat.Emoji.Angry,
+	"Tongue": openwechat.Emoji.Tongue, "Grin": openwechat.Emoji.Grin,
+	"Surprise": openwechat.Emoji.Surprise, "Frown": openwechat.Emoji.Frown,
+	"Ruthless": openwechat.Emoji.Ruthless, "Blush": openwechat.Emoji.Blush,
+	"Scream": openwechat.Emoji.Scream, "Puke": openwechat.Emoji.Puke,
+	"Chuckle": openwechat.Emoji.Chuckle, "Joyful": openwechat.Emoji.Joyful,
+	"Slight": openwechat.Emoji.Slight, "Smug": openwechat.Emoji.Smug,
+	"Hungry": openwechat.Emoji.Hungry, "Drowsy": openwechat.Emoji.Drowsy,
+	"Panic": openwechat.Emoji.Panic, "Sweat": openwechat.Emoji.Sweat,
+	"Laugh": openwechat.Emoji.Laugh, "Commando": openwechat.Emoji.Commando,
+	"Determined": openwechat.Emoji.Determined, "Scold": openwechat.Emoji.Scold,
+	"Shocked": openwechat.Emoji.Shocked, "Shhh": openwechat.Emoji.Shhh,
+	"Dizzy": openwechat.Emoji.Dizzy, "Tormented": openwechat.Emoji.Tormented,
+	"Toasted": openwechat.Emoji.Toasted, "Skull": openwechat.Emoji.Skull,
+	"Hammer": openwechat.Emoji.Hammer, "Wave": openwechat.Emoji.Wave,
+	"Speechless": openwechat.Emoji.Speechless, "NosePick": openwechat.Emoji.NosePick,
+	"Clap": openwechat.Emoji.Clap, "Shame": openwechat.Emoji.Shame,
+	"Trick": openwechat.Emoji.Trick, "BahL": openwechat.Emoji.BahL,
+	"BahR": openwechat.Emoji.BahR, "Yawn": openwechat.Emoji.Yawn,
+	"PoohPooh": openwechat.Emoji.PoohPooh, "Shrunken": openwechat.Emoji.Shrunken,
+	"TearingUp": openwechat.Emoji.TearingUp, "Sly": openwechat.Emoji.Sly,
+	"Kiss": openwechat.Emoji.Kiss, "Wrath": openwechat.Emoji.Wrath,
+	"Whimper": openwechat.Emoji.Whimper, "Cleaver": openwechat.Emoji.Cleaver,
+	"Watermelon": openwechat.Emoji.Watermelon, "Beer": openwechat.Emoji.Beer,
+	"Basketball": openwechat.Emoji.Basketball, "PingPong": openwechat.Emoji.PingPong,
+	"Coffee": openwechat.Emoji.Coffee, "Rice": openwechat.Emoji.Rice,
+	"Pig": openwechat.Emoji.Pig, "Rose": openwechat.Emoji.Rose,
+	"Wilt": openwechat.Emoji.Wilt, "Lips": openwechat.Emoji.Lips,
+	"Heart": openwechat.Emoji.Heart, "BrokenHeart": openwechat.Emoji.BrokenHeart,
+	"Cake": openwechat.Emoji.Cake, "Lightning": openwechat.Emoji.Lightning,
+	"Bomb": openwechat.Emoji.Bomb, "Dagger": openwechat.Emoji.Dagger,
+	"Soccer": openwechat.Emoji.Soccer, "Ladybug": openwechat.Emoji.Ladybug,
+	"Poop": openwechat.Emoji.Poop, "Moon": openwechat.Emoji.Moon,
+	"Sun": openwechat.Emoji.Sun, "Gift": openwechat.Emoji.Gift,
+	"Hug": openwechat.Emoji.Hug, "ThumbsUp": openwechat.Emoji.ThumbsUp,
+	"ThumbsDown": openwechat.Emoji.ThumbsDown, "Shake": openwechat.Emoji.Shake,
+	"Peace": openwechat.Emoji.Peace, "Fight": openwechat.Emoji.Fight,
+	"Beckon": openwechat.Emoji.Beckon, "Fist": openwechat.Emoji.Fist,
+	"Pinky": openwechat.Emoji.Pinky, "RockOn": openwechat.Emoji.RockOn,
+	"Nuhuh": openwechat.Emoji.Nuhuh, "OK": openwechat.Emoji.OK,
+	"InLove": openwechat.Emoji.InLove, "Blowkiss": openwechat.Emoji.Blowkiss,
+	"Waddle": openwechat.Emoji.Waddle, "Tremble": openwechat.Emoji.Tremble,
+	"Aaagh": openwechat.Emoji.Aaagh, "Twirl": openwechat.Emoji.Twirl,
+	"Kotow": openwechat.Emoji.Kotow, "Dramatic": openwechat.Emoji.Dramatic,
+	"JumpRope": openwechat.Emoji.JumpRope, "Surrender": openwechat.Emoji.Surrender,
+	"Hooray": openwechat.Emoji.Hooray, "Meditate": openwechat.Emoji.Meditate,
+	"Smooch": openwechat.Emoji.Smooch, "TaiChiL": openwechat.Emoji.TaiChiL,
+	"TaiChiR": openwechat.Emoji.TaiChiR, "Hey": openwechat.Emoji.Hey,
+	"Facepalm": openwechat.Emoji.Facepalm, "Smirk": openwechat.Emoji.Smirk,
+	"Smart": openwechat.Emoji.Smart, "Moue": openwechat.Emoji.Moue,
+	"Yeah": openwechat.Emoji.Yeah, "Tea": openwechat.Emoji.Tea,
+	"Packet": openwechat.Emoji.Packet, "Candle": openwechat.Emoji.Candle,
+	"Blessing": openwechat.Emoji.Blessing, "Chick": openwechat.Emoji.Chick,
+	"Onlooker": openwechat.Emoji.Onlooker, "GoForIt": openwechat.Emoji.GoForIt,
+	"Sweats": openwechat.Emoji.Sweats, "OMG": openwechat.Emoji.OMG,
+	"Emm": openwechat.Emoji.Emm, "Respect": openwechat.Emoji.Respect,
+	"Doge": openwechat.Emoji.Doge, "NoProb": openwechat.Emoji.NoProb,
+	"MyBad": openwechat.Emoji.MyBad, "KeepFighting": openwechat.Emoji.KeepFighting,
+	"Wow": openwechat.Emoji.Wow, "Rich": openwechat.Emoji.Rich,
+	"Broken": openwechat.Emoji.Broken, "Hurt": openwechat.Emoji.Hurt,
+	"Sigh": openwechat.Emoji.Sigh, "LetMeSee": openwechat.Emoji.LetMeSee,
+	"Awesome": openwechat.Emoji.Awesome, "Boring": openwechat.Emoji.Boring,
+}
+
+// ListEmojiNames returns all 108 available emoji names.
+func ListEmojiNames() []string {
+	names := make([]string, 0, len(fullEmojiMap))
+	for name := range fullEmojiMap {
+		names = append(names, name)
+	}
+	return names
 }
 
 func (b *RealBot) handleMessage(msg *openwechat.Message) {
@@ -432,7 +768,31 @@ func (b *RealBot) convertMessage(msg *openwechat.Message) *WeChatMessage {
 		}
 	}
 
+	wcMsg.ExtraData = make(map[string]string)
+
+	// Detect @me messages in groups
+	if msg.IsAt() {
+		wcMsg.IsAt = true
+		wcMsg.ExtraData["is_at"] = "true"
+	}
+
+	// Convert HTML emoji spans to Unicode characters
+	wcMsg.Content = openwechat.FormatEmoji(wcMsg.Content)
+
 	switch {
+	case msg.IsFriendAdd():
+		wcMsg.MsgType = MsgTypeFriendAdd
+		if info, err := ParseFriendAddMessage(msg); err == nil {
+			wcMsg.ExtraData["verify_content"] = info.Content
+			wcMsg.ExtraData["from_nickname"] = info.FromNickName
+			wcMsg.ExtraData["from_alias"] = info.Alias
+			wcMsg.Content = fmt.Sprintf("[好友请求] %s: %s", info.FromNickName, info.Content)
+		}
+		if b.OnFriendAdd != nil {
+			b.OnFriendAdd(msg)
+		}
+	case msg.IsRecalled():
+		wcMsg.MsgType = MsgTypeRecalled
 	case msg.IsLocation():
 		wcMsg.MsgType = MsgTypeLocation
 		wcMsg.Content = msg.Content
@@ -441,12 +801,44 @@ func (b *RealBot) convertMessage(msg *openwechat.Message) *WeChatMessage {
 		}
 	case msg.IsCard():
 		wcMsg.MsgType = MsgTypeCard
+		if nick, alias, province, city, headImg, err := ParseCardMessage(msg); err == nil {
+			wcMsg.ExtraData["card_nickname"] = nick
+			wcMsg.ExtraData["card_alias"] = alias
+			wcMsg.ExtraData["card_province"] = province
+			wcMsg.ExtraData["card_city"] = city
+			wcMsg.ExtraData["card_avatar"] = headImg
+			wcMsg.Content = fmt.Sprintf("[名片] %s", nick)
+			if alias != "" {
+				wcMsg.Content = fmt.Sprintf("[名片] %s (微信号: %s)", nick, alias)
+			}
+		}
 	case msg.IsEmoticon():
 		wcMsg.MsgType = MsgTypeEmoticon
 	case msg.IsSendRedPacket():
 		wcMsg.MsgType = MsgTypeRedPacket
+	case msg.IsReceiveRedPacket():
+		wcMsg.MsgType = MsgTypeRedPacket
+		wcMsg.ExtraData["red_packet_type"] = "receive"
 	case msg.IsTransferAccounts():
 		wcMsg.MsgType = MsgTypeTransfer
+	case msg.IsArticle():
+		wcMsg.MsgType = MsgTypeArticle
+		if data, err := msg.MediaData(); err == nil && data != nil {
+			wcMsg.ExtraData["article_title"] = data.AppMsg.Title
+			wcMsg.ExtraData["article_url"] = data.AppMsg.URL
+			wcMsg.ExtraData["article_desc"] = data.AppMsg.Des
+			wcMsg.Content = fmt.Sprintf("[文章] %s", data.AppMsg.Title)
+		}
+	case msg.IsVoipInvite():
+		wcMsg.MsgType = MsgTypeVoipInvite
+		wcMsg.Content = "[语音/视频通话]"
+	case msg.IsRenameGroup():
+		wcMsg.MsgType = MsgTypeGroupRename
+	case msg.IsTickled():
+		wcMsg.MsgType = MsgTypeTickle
+		if msg.IsTickledMe() {
+			wcMsg.ExtraData["tickled_me"] = "true"
+		}
 	case msg.IsText():
 		wcMsg.MsgType = MsgTypeText
 	case msg.IsPicture():
@@ -457,8 +849,10 @@ func (b *RealBot) convertMessage(msg *openwechat.Message) *WeChatMessage {
 		wcMsg.MsgType = MsgTypeVideo
 	case msg.IsMedia():
 		wcMsg.MsgType = MsgTypeFile
-	case msg.IsTickled():
-		wcMsg.MsgType = MsgTypeTickle
+		if data, err := msg.MediaData(); err == nil && data != nil {
+			wcMsg.ExtraData["file_name"] = data.AppMsg.Title
+			wcMsg.ExtraData["file_desc"] = data.AppMsg.Des
+		}
 	case msg.IsSystem():
 		wcMsg.MsgType = MsgTypeSystem
 		if msg.IsJoinGroup() {
@@ -466,10 +860,6 @@ func (b *RealBot) convertMessage(msg *openwechat.Message) *WeChatMessage {
 		}
 	default:
 		wcMsg.MsgType = MsgTypeText
-	}
-
-	if msg.IsFriendAdd() && b.OnFriendAdd != nil {
-		b.OnFriendAdd(msg)
 	}
 
 	return wcMsg
