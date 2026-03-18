@@ -139,7 +139,7 @@ func (b *RealBot) LoginAutoOnly() error {
 	var loginErr error
 	if b.cfg.Login.PushLoginEnabled {
 		logger.Info("[LoginAutoOnly] attempting push login...")
-		loginErr = bot.PushLogin(b.storage, openwechat.NewRetryLoginOption())
+		loginErr = bot.PushLogin(b.storage, openwechat.DoNothingBotLoginOption)
 		if loginErr != nil {
 			logger.Warn("[LoginAutoOnly] push login failed", "err", loginErr)
 		} else {
@@ -148,7 +148,7 @@ func (b *RealBot) LoginAutoOnly() error {
 	}
 	if loginErr != nil && b.cfg.Login.HotLoginEnabled {
 		logger.Info("[LoginAutoOnly] attempting hot login...")
-		loginErr = bot.HotLogin(b.storage, openwechat.NewRetryLoginOption())
+		loginErr = bot.HotLogin(b.storage, openwechat.DoNothingBotLoginOption)
 		if loginErr != nil {
 			logger.Warn("[LoginAutoOnly] hot login failed", "err", loginErr)
 		} else {
@@ -184,6 +184,11 @@ func (b *RealBot) LoginAutoOnly() error {
 	}
 
 	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				logger.Error("[LoginAutoOnly] Block goroutine panic", "panic", r)
+			}
+		}()
 		logger.Info("[LoginAutoOnly] bot.Block() started, waiting for session end")
 		bot.Block()
 		b.mu.Lock()
@@ -220,7 +225,9 @@ func (b *RealBot) Login() error {
 
 	if storageHasData && b.cfg.Login.PushLoginEnabled {
 		logger.Info("[Login] step 1: attempting push login (no QR)...")
-		if err := bot.PushLogin(b.storage, openwechat.NewRetryLoginOption()); err == nil {
+		// Use DoNothingBotLoginOption to prevent internal fallback to ScanLogin
+		// which would use PrintlnQrcodeUrl instead of our TUI callback.
+		if err := bot.PushLogin(b.storage, openwechat.DoNothingBotLoginOption); err == nil {
 			logger.Info("[Login] push login succeeded")
 			loggedIn = true
 		} else {
@@ -232,7 +239,7 @@ func (b *RealBot) Login() error {
 
 	if !loggedIn && storageHasData && b.cfg.Login.HotLoginEnabled {
 		logger.Info("[Login] step 2: attempting hot login...")
-		if err := bot.HotLogin(b.storage, openwechat.NewRetryLoginOption()); err == nil {
+		if err := bot.HotLogin(b.storage, openwechat.DoNothingBotLoginOption); err == nil {
 			logger.Info("[Login] hot login succeeded")
 			loggedIn = true
 		} else {
@@ -304,6 +311,11 @@ func (b *RealBot) Login() error {
 	}
 
 	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				logger.Error("[Login] Block goroutine panic", "panic", r)
+			}
+		}()
 		logger.Info("[Login] bot.Block() started, monitoring session")
 		bot.Block()
 		b.mu.Lock()
@@ -863,6 +875,11 @@ func ListEmojiNames() []string {
 }
 
 func (b *RealBot) handleMessage(msg *openwechat.Message) {
+	defer func() {
+		if r := recover(); r != nil {
+			logger.Error("[handleMessage] panic recovered", "panic", r)
+		}
+	}()
 	if b.OnMessage == nil {
 		return
 	}

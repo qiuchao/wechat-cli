@@ -266,7 +266,16 @@ func (m *Manager) restoreRealAccounts() {
 }
 
 func (m *Manager) attemptAutoRelogin(accountID, name, nickname, wxid string) {
-	logger.Info("[AutoRelogin] starting", "accountID", accountID, "name", name, "nickname", nickname)
+	defer func() {
+		if r := recover(); r != nil {
+			logger.Error("[AutoRelogin] panic recovered", "accountID", accountID, "panic", r)
+			_, _ = m.db.MainDB().Exec(`UPDATE accounts SET status = 'offline' WHERE id = ?`, accountID)
+		}
+	}()
+	maxRetries := 3
+	delays := []time.Duration{5 * time.Second, 15 * time.Second, 30 * time.Second}
+
+	logger.Info("[AutoRelogin] starting", "accountID", accountID, "name", name, "nickname", nickname, "maxRetries", maxRetries)
 
 	if !m.cfg.Login.PushLoginEnabled && !m.cfg.Login.HotLoginEnabled {
 		logger.Info("[AutoRelogin] both push and hot login disabled, marking offline", "accountID", accountID)
@@ -274,59 +283,73 @@ func (m *Manager) attemptAutoRelogin(accountID, name, nickname, wxid string) {
 		return
 	}
 
-	realBot := wechat.NewRealBot(m.cfg)
-	if m.cfg.Login.HotLoginEnabled {
-		logger.Info("[AutoRelogin] setting DB hot reload storage", "accountID", accountID)
-		realBot.SetStorage(wechat.NewDBHotReloadStorage(m.db.MainDB(), accountID))
-	}
+	m.mu.RLock()
+	server := m.server
+	m.mu.RUnlock()
 
-	accDB, err := m.db.AccountDB(accountID)
-	if err != nil {
-		logger.Error("[AutoRelogin] failed to open account DB", "accountID", accountID, "err", err)
+	for attempt := 0; attempt < maxRetries; attempt++ {
+		if attempt > 0 {
+			delay := delays[attempt-1]
+			logger.Info("[AutoRelogin] waiting before retry", "accountID", accountID, "attempt", attempt+1, "delay", delay)
+			time.Sleep(delay)
+		}
+
+		logger.Info("[AutoRelogin] attempt", "accountID", accountID, "attempt", attempt+1)
+
+		realBot := wechat.NewRealBot(m.cfg)
+		if m.cfg.Login.HotLoginEnabled {
+			realBot.SetStorage(wechat.NewDBHotReloadStorage(m.db.MainDB(), accountID))
+		}
+
+		accDB, err := m.db.AccountDB(accountID)
+		if err != nil {
+			logger.Error("[AutoRelogin] failed to open account DB", "accountID", accountID, "err", err)
+			continue
+		}
+
+		ctx := &AccountContext{
+			ID:       accountID,
+			Name:     name,
+			Nickname: nickname,
+			WxID:     wxid,
+			Status:   "reconnecting",
+			Bot:      realBot,
+			RealBot:  realBot,
+		}
+
+		if m.cfg.Media.AutoDownload {
+			mediaDir := config.ExpandPath(m.cfg.Media.DownloadDir)
+			ctx.downloader = wechat.NewMediaDownloader(mediaDir, m.cfg.Media.Concurrency)
+		}
+
+		m.mu.Lock()
+		m.accounts[accountID] = ctx
+		m.mu.Unlock()
+
+		m.setupRealBotCallbacks(realBot, accountID, name, accDB, server)
+
+		if err := realBot.LoginAutoOnly(); err != nil {
+			logger.Warn("[AutoRelogin] attempt failed", "accountID", accountID, "attempt", attempt+1, "err", err)
+			m.mu.Lock()
+			if ctx.downloader != nil {
+				ctx.downloader.Stop()
+			}
+			delete(m.accounts, accountID)
+			m.mu.Unlock()
+			continue
+		}
+
+		logger.Info("[AutoRelogin] succeeded", "accountID", accountID, "attempt", attempt+1)
 		return
 	}
 
-	ctx := &AccountContext{
-		ID:       accountID,
-		Name:     name,
-		Nickname: nickname,
-		WxID:     wxid,
-		Status:   "reconnecting",
-		Bot:      realBot,
-		RealBot:  realBot,
-	}
-
-	if m.cfg.Media.AutoDownload {
-		mediaDir := config.ExpandPath(m.cfg.Media.DownloadDir)
-		ctx.downloader = wechat.NewMediaDownloader(mediaDir, m.cfg.Media.Concurrency)
-		logger.Info("[AutoRelogin] media downloader initialized", "accountID", accountID)
-	}
-
-	m.mu.Lock()
-	m.accounts[accountID] = ctx
-	server := m.server
-	m.mu.Unlock()
-
-	m.setupRealBotCallbacks(realBot, accountID, name, accDB, server)
-
-	logger.Info("[AutoRelogin] calling LoginAutoOnly...", "accountID", accountID)
-	if err := realBot.LoginAutoOnly(); err != nil {
-		logger.Warn("[AutoRelogin] failed, cleaning up and marking offline", "accountID", accountID, "err", err)
-		m.mu.Lock()
-		if ctx.downloader != nil {
-			ctx.downloader.Stop()
-		}
-		delete(m.accounts, accountID)
-		m.mu.Unlock()
-		_, _ = m.db.MainDB().Exec(`UPDATE accounts SET status = 'offline' WHERE id = ?`, accountID)
-		if server != nil {
-			server.BroadcastEvent("event.account_status", map[string]interface{}{
-				"account_id": accountID,
-				"status":     "offline",
-			})
-		}
-	} else {
-		logger.Info("[AutoRelogin] succeeded", "accountID", accountID)
+	logger.Warn("[AutoRelogin] all retries exhausted, marking offline", "accountID", accountID)
+	_, _ = m.db.MainDB().Exec(`UPDATE accounts SET status = 'offline' WHERE id = ?`, accountID)
+	if server != nil {
+		server.BroadcastEvent("event.account_status", map[string]interface{}{
+			"account_id": accountID,
+			"status":     "offline",
+		})
 	}
 }
 
@@ -428,6 +451,15 @@ func (m *Manager) realLogin(name string) (string, string, error) {
 
 	logger.Info("[realLogin] launching login goroutine", "accountID", accountID)
 	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				logger.Error("[realLogin] goroutine panic recovered", "accountID", accountID, "panic", r)
+				m.mu.Lock()
+				ctx.Status = "login_failed"
+				m.mu.Unlock()
+				_, _ = m.db.MainDB().Exec(`UPDATE accounts SET status = 'login_failed' WHERE id = ?`, accountID)
+			}
+		}()
 		logger.Info("[realLogin] goroutine: calling realBot.Login()")
 		if err := realBot.Login(); err != nil {
 			logger.Error("[realLogin] goroutine: login failed", "accountID", accountID, "err", err)
@@ -473,6 +505,11 @@ func (m *Manager) setupRealBotCallbacks(realBot *wechat.RealBot, accountID, name
 	}
 
 	realBot.OnLogin = func(user UserInfo) {
+		defer func() {
+			if r := recover(); r != nil {
+				logger.Error("[Callbacks] OnLogin panic recovered", "accountID", accountID, "panic", r)
+			}
+		}()
 		logger.Info("[Callbacks] OnLogin fired", "accountID", accountID, "nickname", user.Nickname, "wxid", user.WxID)
 		m.mu.Lock()
 		ctx, ok := m.accounts[accountID]
@@ -512,9 +549,13 @@ func (m *Manager) setupRealBotCallbacks(realBot *wechat.RealBot, accountID, name
 	}
 
 	realBot.OnLogout = func() {
+		defer func() {
+			if r := recover(); r != nil {
+				logger.Error("[Callbacks] OnLogout panic recovered", "accountID", accountID, "panic", r)
+			}
+		}()
 		logger.Info("[Callbacks] OnLogout fired, attempting auto-reconnect", "accountID", accountID)
 
-		// Save hot reload data before cleanup
 		realBot.DumpHotReloadStorage()
 
 		m.mu.Lock()
@@ -646,6 +687,11 @@ func (m *Manager) syncContactsAndGroups(realBot *wechat.RealBot, accountID strin
 }
 
 func (m *Manager) handleRealMessage(accountID string, accDB *sql.DB, msg *wechat.WeChatMessage, server BroadcastServer) {
+	defer func() {
+		if r := recover(); r != nil {
+			logger.Error("[handleRealMessage] panic recovered", "accountID", accountID, "panic", r)
+		}
+	}()
 	now := time.Now().Format(time.RFC3339)
 
 	var conversationID string

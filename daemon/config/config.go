@@ -68,7 +68,7 @@ func DefaultConfig() *Config {
 			HotLoginEnabled:  true,
 			HotStorageFile:   "",
 			PushLoginEnabled: true,
-			DesktopMode:      true,
+			DesktopMode:      false,
 		},
 		Media: MediaConfig{
 			DownloadDir:  "~/.wechat-cli/media",

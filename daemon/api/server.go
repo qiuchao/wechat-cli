@@ -60,6 +60,11 @@ func (s *Server) Stop() {
 }
 
 func (s *Server) acceptLoop() {
+	defer func() {
+		if r := recover(); r != nil {
+			logger.Error("[acceptLoop] panic recovered", "panic", r)
+		}
+	}()
 	for {
 		conn, err := s.listener.Accept()
 		if err != nil {
@@ -138,6 +143,11 @@ func (s *Server) BroadcastEvent(method string, params interface{}) {
 
 func (c *Client) readLoop() {
 	defer c.server.removeClient(c)
+	defer func() {
+		if r := recover(); r != nil {
+			logger.Error("[readLoop] panic recovered", "remote", c.conn.RemoteAddr().String(), "panic", r)
+		}
+	}()
 
 	for {
 		payload, err := DecodeFrame(c.conn)
@@ -169,6 +179,11 @@ func (c *Client) readLoop() {
 }
 
 func (c *Client) writeLoop() {
+	defer func() {
+		if r := recover(); r != nil {
+			logger.Error("[writeLoop] panic recovered", "remote", c.conn.RemoteAddr().String(), "panic", r)
+		}
+	}()
 	for frame := range c.sendCh {
 		_, err := c.conn.Write(frame)
 		if err != nil {

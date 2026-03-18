@@ -67,7 +67,7 @@ func loadConfig(path string) (*config.Config, error) {
 		return config.Load(path)
 	}
 
-	candidates := []string{"config.toml", "config.test.toml", "config.example.toml"}
+	candidates := []string{"config.prod.toml", "config.toml", "config.test.toml", "config.example.toml"}
 	for _, c := range candidates {
 		if _, err := os.Stat(c); err == nil {
 			logger.Info("Using config file", "path", c)
