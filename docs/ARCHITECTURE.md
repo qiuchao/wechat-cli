@@ -279,8 +279,7 @@ struct App {
 ```
 ~/.wechat-cli/
 ├── config.toml                 # 用户配置
-├── main.db                     # 主数据库
-├── hot_storage.json            # 热登录会话数据
+├── main.db                     # 主数据库（含热登录会话数据）
 ├── accounts/
 │   └── {account_id}.db         # 每个账号独立数据库
 └── media/

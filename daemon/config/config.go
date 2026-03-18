@@ -48,7 +48,7 @@ type MediaConfig struct {
 }
 
 func DefaultConfig() *Config {
-	return &Config{
+	cfg := &Config{
 		Daemon: DaemonConfig{
 			DataDir:  "~/.wechat-cli",
 			LogLevel: "info",
@@ -66,7 +66,7 @@ func DefaultConfig() *Config {
 		},
 		Login: LoginConfig{
 			HotLoginEnabled:  true,
-			HotStorageFile:   "~/.wechat-cli/hot_storage.json",
+			HotStorageFile:   "",
 			PushLoginEnabled: true,
 			DesktopMode:      true,
 		},
@@ -76,6 +76,10 @@ func DefaultConfig() *Config {
 			AutoDownload: true,
 		},
 	}
+	cfg.Daemon.DataDir = ExpandPath(cfg.Daemon.DataDir)
+	cfg.Login.HotStorageFile = ExpandPath(cfg.Login.HotStorageFile)
+	cfg.Media.DownloadDir = ExpandPath(cfg.Media.DownloadDir)
+	return cfg
 }
 
 func Load(path string) (*Config, error) {

@@ -19,6 +19,12 @@ func InitMainDB(db *sql.DB) error {
 		key TEXT PRIMARY KEY,
 		value TEXT
 	);
+
+	CREATE TABLE IF NOT EXISTS hot_reload_storage (
+		account_id TEXT PRIMARY KEY,
+		data BLOB,
+		updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+	);
 	`
 	_, err := db.Exec(schema)
 	return err

@@ -152,8 +152,8 @@
 
 ### 4.1 热登录 ✅
 - [x] 配置框架（config 结构、API）
-- [x] 实现 `HotLogin` 会话持久化（FileHotReloadStorage）
-- [x] 会话数据保存到配置路径
+- [x] 实现 `HotLogin` 会话持久化（DBHotReloadStorage）
+- [x] 会话数据存储在 main.db 的 hot_reload_storage 表中
 - [x] 重启 Daemon 免扫码
 
 ### 4.2 免扫码登录 ✅

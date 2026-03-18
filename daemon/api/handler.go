@@ -138,11 +138,14 @@ func (h *Handler) handleAccountLogin(req *Request) *Response {
 		params.Name = "default"
 	}
 
+	logger.Info("[RPC] account.login", "name", params.Name)
 	accountID, qrcodeURL, err := h.accountMgr.Login(params.Name)
 	if err != nil {
+		logger.Error("[RPC] account.login failed", "name", params.Name, "err", err)
 		return NewErrorResponse(req.ID, -32000, "Login failed: "+err.Error())
 	}
 
+	logger.Info("[RPC] account.login response", "accountID", accountID, "hasQR", qrcodeURL != "")
 	return NewResponse(req.ID, map[string]interface{}{
 		"account_id": accountID,
 		"qrcode_url": qrcodeURL,
@@ -160,10 +163,13 @@ func (h *Handler) handleAccountLogout(req *Request) *Response {
 		return NewErrorResponse(req.ID, -32602, "account_id is required")
 	}
 
+	logger.Info("[RPC] account.logout", "accountID", params.AccountID)
 	if err := h.accountMgr.Logout(params.AccountID); err != nil {
+		logger.Error("[RPC] account.logout failed", "accountID", params.AccountID, "err", err)
 		return NewErrorResponse(req.ID, -32000, "Logout failed: "+err.Error())
 	}
 
+	logger.Info("[RPC] account.logout completed", "accountID", params.AccountID)
 	return NewResponse(req.ID, map[string]interface{}{})
 }
 
@@ -172,6 +178,7 @@ func (h *Handler) handleAccountList(req *Request) *Response {
 	if accounts == nil {
 		accounts = []account.AccountInfo{}
 	}
+	logger.Info("[RPC] account.list", "count", len(accounts))
 	return NewResponse(req.ID, map[string]interface{}{
 		"accounts": accounts,
 	})
@@ -1131,6 +1138,24 @@ func (h *Handler) handleRetryMessage(req *Request, client *Client) *Response {
 		return NewErrorResponse(req.ID, -32000, "Message not found: "+err.Error())
 	}
 
+	// In real mode, actually resend via WeChat
+	if !h.cfg.Testing.Enabled {
+		var sendErr error
+		switch msgType {
+		case "text":
+			sendErr = h.accountMgr.SendText(params.AccountID, convID, content)
+		case "image":
+			sendErr = h.accountMgr.SendImage(params.AccountID, convID, content)
+		case "file":
+			sendErr = h.accountMgr.SendFile(params.AccountID, convID, content)
+		case "video":
+			sendErr = h.accountMgr.SendVideo(params.AccountID, convID, content)
+		}
+		if sendErr != nil {
+			return NewErrorResponse(req.ID, -32000, "Retry send failed: "+sendErr.Error())
+		}
+	}
+
 	now := time.Now().Format(time.RFC3339)
 	_, _ = accDB.Exec(
 		`UPDATE messages SET send_status = 'sent', created_at = ? WHERE id = ?`,
@@ -1519,29 +1544,36 @@ func (h *Handler) handleGroupMembersFull(req *Request) *Response {
 		Nickname   string `json:"nickname"`
 		RemarkName string `json:"remark_name"`
 	}
+	selfID := "mock_self"
+	selfName := "我"
+	if !h.cfg.Testing.Enabled {
+		if acc, ok := h.accountMgr.GetAccount(params.AccountID); ok {
+			selfID = acc.WxID
+			selfName = acc.Nickname
+		}
+	}
+
 	var members []member
 	for rows.Next() {
 		var m member
 		if err := rows.Scan(&m.ID, &m.Name, &m.Nickname, &m.RemarkName); err != nil {
 			continue
 		}
-		// 加入自己
-		if m.ID == "mock_self" {
-			m.Nickname = "我"
+		if m.ID == selfID {
+			m.Nickname = selfName
 		}
 		members = append(members, m)
 	}
 
-	// 加入 mock_self（自己也是成员）
 	hasSelf := false
 	for _, m := range members {
-		if m.ID == "mock_self" {
+		if m.ID == selfID {
 			hasSelf = true
 			break
 		}
 	}
 	if !hasSelf {
-		members = append([]member{{ID: "mock_self", Name: "mock_self", Nickname: "我", RemarkName: ""}}, members...)
+		members = append([]member{{ID: selfID, Name: selfID, Nickname: selfName, RemarkName: ""}}, members...)
 	}
 
 	if members == nil {
@@ -1611,7 +1643,7 @@ func (h *Handler) handleDndSet(req *Request) *Response {
 func (h *Handler) handleLoginConfig(req *Request) *Response {
 	return NewResponse(req.ID, map[string]interface{}{
 		"hot_login_enabled":  h.cfg.Login.HotLoginEnabled,
-		"hot_storage_file":   h.cfg.Login.HotStorageFile,
+		"hot_storage":        "database",
 		"push_login_enabled": h.cfg.Login.PushLoginEnabled,
 		"desktop_mode":       h.cfg.Login.DesktopMode,
 		"test_mode":          h.cfg.Testing.Enabled,
@@ -1725,19 +1757,23 @@ func (h *Handler) handleBatchSend(req *Request) *Response {
 
 	var successCount, failCount int
 	for _, cid := range params.ConversationIDs {
-		var sendErr error
-		switch params.MsgType {
-		case "image":
-			sendErr = h.accountMgr.SendImage(params.AccountID, cid, params.Path)
-		case "file":
-			sendErr = h.accountMgr.SendFile(params.AccountID, cid, params.Path)
-		default:
-			sendErr = h.accountMgr.SendText(params.AccountID, cid, params.Content)
+		if !h.cfg.Testing.Enabled {
+			var sendErr error
+			switch params.MsgType {
+			case "image":
+				sendErr = h.accountMgr.SendImage(params.AccountID, cid, params.Path)
+			case "file":
+				sendErr = h.accountMgr.SendFile(params.AccountID, cid, params.Path)
+			default:
+				sendErr = h.accountMgr.SendText(params.AccountID, cid, params.Content)
+			}
+			if sendErr != nil {
+				failCount++
+				logger.Warn("Batch send failed", "conversation", cid, "err", sendErr)
+				continue
+			}
 		}
-		if sendErr != nil {
-			failCount++
-			logger.Warn("Batch send failed", "conversation", cid, "err", sendErr)
-		} else {
+		{
 			successCount++
 			accDB, dbErr := h.db.AccountDB(params.AccountID)
 			if dbErr == nil {

@@ -45,7 +45,6 @@ func main() {
 		os.Exit(1)
 	}
 
-	// 测试模式：恢复已有账号（补充测试数据 + 重启模拟器）
 	accountMgr.RestoreAccounts()
 
 	printBanner(cfg)
@@ -53,7 +52,14 @@ func main() {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	sig := <-sigCh
-	logger.Info("Received signal, shutting down", "signal", sig)
+	logger.Info("Received signal, shutting down gracefully", "signal", sig)
+
+	logger.Info("Shutting down account manager...")
+	accountMgr.Shutdown()
+	logger.Info("Account manager shut down, stopping API server...")
+	server.Stop()
+	logger.Info("API server stopped")
+	logger.Info("Daemon stopped successfully")
 }
 
 func loadConfig(path string) (*config.Config, error) {

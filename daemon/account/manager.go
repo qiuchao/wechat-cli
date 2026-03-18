@@ -68,6 +68,31 @@ func (m *Manager) IsTestMode() bool {
 	return m.cfg.Testing.Enabled
 }
 
+func (m *Manager) Shutdown() {
+	logger.Info("[Shutdown] starting graceful shutdown of all accounts")
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	count := len(m.accounts)
+	logger.Info("[Shutdown] active accounts to clean up", "count", count)
+	for id, ctx := range m.accounts {
+		logger.Info("[Shutdown] cleaning up account", "id", id, "status", ctx.Status)
+		if ctx.simulator != nil {
+			ctx.simulator.Stop()
+			logger.Info("[Shutdown] simulator stopped", "id", id)
+		}
+		if ctx.downloader != nil {
+			ctx.downloader.Stop()
+			logger.Info("[Shutdown] downloader stopped", "id", id)
+		}
+		if ctx.RealBot != nil {
+			logger.Info("[Shutdown] dumping hot reload storage", "id", id)
+			ctx.RealBot.DumpHotReloadStorage()
+		}
+		logger.Info("[Shutdown] account cleaned up", "id", id)
+	}
+	logger.Info("[Shutdown] all accounts cleaned up")
+}
+
 // migrateToFixedAccountID migrates old timestamp-format accounts (acc_<timestamp>) to fixed acc_test.
 func (m *Manager) migrateToFixedAccountID() {
 	const fixedID = "acc_test"
@@ -212,54 +237,87 @@ func (m *Manager) restoreTestAccounts() {
 }
 
 func (m *Manager) restoreRealAccounts() {
+	logger.Info("[RestoreReal] checking for accounts to restore")
 	rows, err := m.db.MainDB().Query(
 		`SELECT id, name, nickname, wxid FROM accounts WHERE status = 'online'`,
 	)
 	if err != nil {
-		logger.Error("RestoreAccounts: query failed", "err", err)
+		logger.Error("[RestoreReal] query failed", "err", err)
 		return
 	}
 	defer rows.Close()
 
+	count := 0
 	for rows.Next() {
 		var id, name, nickname, wxid string
 		if err := rows.Scan(&id, &name, &nickname, &wxid); err != nil {
+			logger.Error("[RestoreReal] scan failed", "err", err)
 			continue
 		}
-		// Mark as needing re-login; user or push-login will handle reconnection
+		count++
 		_, _ = m.db.MainDB().Exec(
 			`UPDATE accounts SET status = 'reconnecting' WHERE id = ?`, id,
 		)
-		logger.Info("RestoreAccounts: real account marked for reconnection", "id", id, "name", name)
+		logger.Info("[RestoreReal] account marked for reconnection, launching auto-relogin", "id", id, "name", name, "nickname", nickname)
 
 		go m.attemptAutoRelogin(id, name, nickname, wxid)
 	}
+	logger.Info("[RestoreReal] done", "accountsToRestore", count)
 }
 
 func (m *Manager) attemptAutoRelogin(accountID, name, nickname, wxid string) {
+	logger.Info("[AutoRelogin] starting", "accountID", accountID, "name", name, "nickname", nickname)
+
 	if !m.cfg.Login.PushLoginEnabled && !m.cfg.Login.HotLoginEnabled {
-		logger.Info("Auto re-login disabled, account needs manual login", "id", accountID)
+		logger.Info("[AutoRelogin] both push and hot login disabled, marking offline", "accountID", accountID)
+		_, _ = m.db.MainDB().Exec(`UPDATE accounts SET status = 'offline' WHERE id = ?`, accountID)
 		return
 	}
 
-	logger.Info("Attempting auto re-login", "id", accountID)
-
 	realBot := wechat.NewRealBot(m.cfg)
+	if m.cfg.Login.HotLoginEnabled {
+		logger.Info("[AutoRelogin] setting DB hot reload storage", "accountID", accountID)
+		realBot.SetStorage(wechat.NewDBHotReloadStorage(m.db.MainDB(), accountID))
+	}
 
 	accDB, err := m.db.AccountDB(accountID)
 	if err != nil {
-		logger.Error("Auto re-login: open account db failed", "id", accountID, "err", err)
+		logger.Error("[AutoRelogin] failed to open account DB", "accountID", accountID, "err", err)
 		return
 	}
 
-	m.mu.RLock()
+	ctx := &AccountContext{
+		ID:       accountID,
+		Name:     name,
+		Nickname: nickname,
+		WxID:     wxid,
+		Status:   "reconnecting",
+		Bot:      realBot,
+		RealBot:  realBot,
+	}
+
+	if m.cfg.Media.AutoDownload {
+		mediaDir := config.ExpandPath(m.cfg.Media.DownloadDir)
+		ctx.downloader = wechat.NewMediaDownloader(mediaDir, m.cfg.Media.Concurrency)
+		logger.Info("[AutoRelogin] media downloader initialized", "accountID", accountID)
+	}
+
+	m.mu.Lock()
+	m.accounts[accountID] = ctx
 	server := m.server
-	m.mu.RUnlock()
+	m.mu.Unlock()
 
 	m.setupRealBotCallbacks(realBot, accountID, name, accDB, server)
 
-	if err := realBot.Login(); err != nil {
-		logger.Warn("Auto re-login failed, account offline", "id", accountID, "err", err)
+	logger.Info("[AutoRelogin] calling LoginAutoOnly...", "accountID", accountID)
+	if err := realBot.LoginAutoOnly(); err != nil {
+		logger.Warn("[AutoRelogin] failed, cleaning up and marking offline", "accountID", accountID, "err", err)
+		m.mu.Lock()
+		if ctx.downloader != nil {
+			ctx.downloader.Stop()
+		}
+		delete(m.accounts, accountID)
+		m.mu.Unlock()
 		_, _ = m.db.MainDB().Exec(`UPDATE accounts SET status = 'offline' WHERE id = ?`, accountID)
 		if server != nil {
 			server.BroadcastEvent("event.account_status", map[string]interface{}{
@@ -267,6 +325,8 @@ func (m *Manager) attemptAutoRelogin(accountID, name, nickname, wxid string) {
 				"status":     "offline",
 			})
 		}
+	} else {
+		logger.Info("[AutoRelogin] succeeded", "accountID", accountID)
 	}
 }
 
@@ -278,39 +338,71 @@ func (m *Manager) Login(name string) (accountID string, qrcodeURL string, err er
 }
 
 func (m *Manager) realLogin(name string) (string, string, error) {
-	accountID := fmt.Sprintf("acc_%d", time.Now().UnixMilli())
+	logger.Info("[realLogin] starting", "name", name)
 
-	_, err := m.db.MainDB().Exec(
+	var accountID string
+	err := m.db.MainDB().QueryRow(
+		`SELECT id FROM accounts WHERE name = ? ORDER BY created_at DESC LIMIT 1`, name,
+	).Scan(&accountID)
+	if err != nil || accountID == "" {
+		accountID = fmt.Sprintf("acc_%s", name)
+		logger.Info("[realLogin] no existing account found, using new ID", "accountID", accountID)
+	} else {
+		logger.Info("[realLogin] reusing existing account", "accountID", accountID)
+	}
+
+	// If there's already a login in progress for this account, clean up the old one
+	m.mu.Lock()
+	if existing, ok := m.accounts[accountID]; ok {
+		logger.Info("[realLogin] existing context found, cleaning up", "accountID", accountID, "oldStatus", existing.Status)
+		if existing.RealBot != nil {
+			existing.RealBot.Logout()
+		}
+		if existing.downloader != nil {
+			existing.downloader.Stop()
+		}
+		delete(m.accounts, accountID)
+	}
+	m.mu.Unlock()
+
+	_, err = m.db.MainDB().Exec(
 		`INSERT OR IGNORE INTO accounts (id, name, nickname, wxid, status, created_at) VALUES (?, ?, '', '', 'logging_in', ?)`,
 		accountID, name, time.Now().Format(time.RFC3339),
 	)
+	_, _ = m.db.MainDB().Exec(`UPDATE accounts SET status = 'logging_in' WHERE id = ?`, accountID)
 	if err != nil {
+		logger.Error("[realLogin] failed to create account record", "err", err)
 		return "", "", fmt.Errorf("create account record: %w", err)
 	}
 
 	accDB, err := m.db.AccountDB(accountID)
 	if err != nil {
+		logger.Error("[realLogin] failed to init account DB", "accountID", accountID, "err", err)
 		return "", "", fmt.Errorf("init account db: %w", err)
 	}
+	logger.Info("[realLogin] account DB ready", "accountID", accountID)
 
 	realBot := wechat.NewRealBot(m.cfg)
-
-	qrcodeCh := make(chan string, 1)
+	if m.cfg.Login.HotLoginEnabled {
+		logger.Info("[realLogin] setting DB hot reload storage", "accountID", accountID)
+		realBot.SetStorage(wechat.NewDBHotReloadStorage(m.db.MainDB(), accountID))
+	} else {
+		logger.Info("[realLogin] hot login disabled, no storage set")
+	}
 
 	m.mu.RLock()
 	server := m.server
 	m.mu.RUnlock()
 
 	realBot.OnQrCode = func(qrcodeURL string) {
-		select {
-		case qrcodeCh <- qrcodeURL:
-		default:
-		}
+		logger.Info("[realLogin] OnQrCode callback fired, broadcasting to TUI", "accountID", accountID, "url", qrcodeURL)
 		if server != nil {
 			server.BroadcastEvent("event.login_qrcode", map[string]interface{}{
 				"account_id": accountID,
 				"qrcode_url": qrcodeURL,
 			})
+		} else {
+			logger.Warn("[realLogin] OnQrCode: no server to broadcast to")
 		}
 	}
 
@@ -327,15 +419,18 @@ func (m *Manager) realLogin(name string) (string, string, error) {
 	if m.cfg.Media.AutoDownload {
 		mediaDir := config.ExpandPath(m.cfg.Media.DownloadDir)
 		ctx.downloader = wechat.NewMediaDownloader(mediaDir, m.cfg.Media.Concurrency)
+		logger.Info("[realLogin] media downloader initialized", "dir", mediaDir)
 	}
 
 	m.mu.Lock()
 	m.accounts[accountID] = ctx
 	m.mu.Unlock()
 
+	logger.Info("[realLogin] launching login goroutine", "accountID", accountID)
 	go func() {
+		logger.Info("[realLogin] goroutine: calling realBot.Login()")
 		if err := realBot.Login(); err != nil {
-			logger.Error("Real WeChat login failed", "err", err)
+			logger.Error("[realLogin] goroutine: login failed", "accountID", accountID, "err", err)
 			m.mu.Lock()
 			ctx.Status = "login_failed"
 			m.mu.Unlock()
@@ -347,27 +442,20 @@ func (m *Manager) realLogin(name string) (string, string, error) {
 					"error":      err.Error(),
 				})
 			}
+		} else {
+			logger.Info("[realLogin] goroutine: login completed successfully", "accountID", accountID)
 		}
 	}()
 
-	// Wait for QR code URL (with timeout)
-	select {
-	case url := <-qrcodeCh:
-		return accountID, url, nil
-	case <-time.After(30 * time.Second):
-		// If push/hot login succeeds, no QR code is needed
-		m.mu.RLock()
-		status := ctx.Status
-		m.mu.RUnlock()
-		if status == "online" {
-			return accountID, "", nil
-		}
-		return accountID, "", nil
-	}
+	logger.Info("[realLogin] returning immediately (login runs async)", "accountID", accountID)
+	return accountID, "", nil
 }
 
 func (m *Manager) setupRealBotCallbacks(realBot *wechat.RealBot, accountID, name string, accDB *sql.DB, server BroadcastServer) {
+	logger.Info("[Callbacks] setting up callbacks", "accountID", accountID, "name", name)
+
 	realBot.OnScanned = func() {
+		logger.Info("[Callbacks] OnScanned fired, broadcasting event.login_scanned", "accountID", accountID)
 		if server != nil {
 			server.BroadcastEvent("event.login_scanned", map[string]interface{}{
 				"account_id": accountID,
@@ -376,6 +464,7 @@ func (m *Manager) setupRealBotCallbacks(realBot *wechat.RealBot, accountID, name
 	}
 
 	realBot.OnConfirmed = func() {
+		logger.Info("[Callbacks] OnConfirmed fired, broadcasting event.login_confirmed", "accountID", accountID)
 		if server != nil {
 			server.BroadcastEvent("event.login_confirmed", map[string]interface{}{
 				"account_id": accountID,
@@ -384,6 +473,7 @@ func (m *Manager) setupRealBotCallbacks(realBot *wechat.RealBot, accountID, name
 	}
 
 	realBot.OnLogin = func(user UserInfo) {
+		logger.Info("[Callbacks] OnLogin fired", "accountID", accountID, "nickname", user.Nickname, "wxid", user.WxID)
 		m.mu.Lock()
 		ctx, ok := m.accounts[accountID]
 		if ok {
@@ -392,17 +482,25 @@ func (m *Manager) setupRealBotCallbacks(realBot *wechat.RealBot, accountID, name
 			ctx.Status = "online"
 			ctx.RealBot = realBot
 			ctx.Bot = realBot
+			logger.Info("[Callbacks] account context updated to online", "accountID", accountID)
+		} else {
+			logger.Warn("[Callbacks] OnLogin: account context not found in map", "accountID", accountID)
 		}
 		m.mu.Unlock()
+
+		logger.Info("[Callbacks] saving hot reload data after login", "accountID", accountID)
+		realBot.DumpHotReloadStorage()
 
 		_, _ = m.db.MainDB().Exec(
 			`UPDATE accounts SET status = 'online', nickname = ?, wxid = ?, last_login_at = ? WHERE id = ?`,
 			user.Nickname, user.WxID, time.Now().Format(time.RFC3339), accountID,
 		)
 
+		logger.Info("[Callbacks] syncing contacts and groups...", "accountID", accountID)
 		m.syncContactsAndGroups(realBot, accountID, accDB)
 
 		if server != nil {
+			logger.Info("[Callbacks] broadcasting event.account_status=online", "accountID", accountID)
 			server.BroadcastEvent("event.account_status", map[string]interface{}{
 				"account_id": accountID,
 				"status":     "online",
@@ -410,29 +508,40 @@ func (m *Manager) setupRealBotCallbacks(realBot *wechat.RealBot, accountID, name
 				"wxid":       user.WxID,
 			})
 		}
-		logger.Info("Real account logged in", "account", accountID, "nickname", user.Nickname)
+		logger.Info("[Callbacks] login flow completed", "account", accountID, "nickname", user.Nickname)
 	}
 
 	realBot.OnLogout = func() {
+		logger.Info("[Callbacks] OnLogout fired, attempting auto-reconnect", "accountID", accountID)
+
+		// Save hot reload data before cleanup
+		realBot.DumpHotReloadStorage()
+
 		m.mu.Lock()
+		var savedNickname, savedWxID string
 		if ctx, ok := m.accounts[accountID]; ok {
-			ctx.Status = "offline"
+			savedNickname = ctx.Nickname
+			savedWxID = ctx.WxID
+			ctx.Status = "reconnecting"
 			if ctx.downloader != nil {
 				ctx.downloader.Stop()
+				logger.Info("[Callbacks] media downloader stopped", "accountID", accountID)
 			}
 		}
 		delete(m.accounts, accountID)
 		m.mu.Unlock()
 
-		_, _ = m.db.MainDB().Exec(`UPDATE accounts SET status = 'offline' WHERE id = ?`, accountID)
+		_, _ = m.db.MainDB().Exec(`UPDATE accounts SET status = 'reconnecting' WHERE id = ?`, accountID)
 
 		if server != nil {
 			server.BroadcastEvent("event.account_status", map[string]interface{}{
 				"account_id": accountID,
-				"status":     "offline",
+				"status":     "reconnecting",
 			})
 		}
-		logger.Info("Real account logged out", "account", accountID)
+
+		logger.Info("[Callbacks] starting auto-reconnect after logout", "accountID", accountID)
+		go m.attemptAutoRelogin(accountID, name, savedNickname, savedWxID)
 	}
 
 	realBot.OnMessage = func(msg *wechat.WeChatMessage) {
@@ -440,7 +549,7 @@ func (m *Manager) setupRealBotCallbacks(realBot *wechat.RealBot, accountID, name
 	}
 
 	realBot.OnFriendAdd = func(msg *openwechat.Message) {
-		logger.Info("Friend add request received", "account", accountID)
+		logger.Info("[Callbacks] friend add request received", "account", accountID)
 		now := time.Now().Format(time.RFC3339)
 		senderInfo, err := msg.Sender()
 		fromID := ""
@@ -558,6 +667,22 @@ func (m *Manager) handleRealMessage(accountID string, accDB *sql.DB, msg *wechat
 		}
 	}
 
+	// Ensure conversation record exists for new contacts
+	var convType string
+	if msg.IsGroup {
+		convType = "group"
+	} else {
+		convType = "private"
+	}
+	displayName := msg.SenderNickname
+	if msg.IsGroup {
+		displayName = msg.GroupName
+	}
+	_, _ = accDB.Exec(
+		`INSERT OR IGNORE INTO conversations (id, display_name, type, unread_count, updated_at) VALUES (?, ?, ?, 0, ?)`,
+		conversationID, displayName, convType, now,
+	)
+
 	result, err := accDB.Exec(
 		`INSERT INTO messages (conversation_id, sender_id, sender_name, msg_type, content, extra_data, is_from_self, created_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -628,15 +753,15 @@ func (m *Manager) handleRealMessage(accountID string, accDB *sql.DB, msg *wechat
 
 	// Store last raw message per conversation for AsRead
 	if msg.RawMsg != nil {
-		m.mu.RLock()
+		m.mu.Lock()
 		accCtx, accOk := m.accounts[accountID]
-		m.mu.RUnlock()
 		if accOk {
 			if accCtx.lastMsgPerConv == nil {
 				accCtx.lastMsgPerConv = make(map[string]*openwechat.Message)
 			}
 			accCtx.lastMsgPerConv[conversationID] = msg.RawMsg
 		}
+		m.mu.Unlock()
 	}
 
 	// Handle recalled messages: mark original as revoked
@@ -903,20 +1028,29 @@ func (m *Manager) insertTestData(db *sql.DB, td *testmode.TestData) error {
 }
 
 func (m *Manager) Logout(accountID string) error {
+	logger.Info("[Logout] requested", "accountID", accountID)
 	m.mu.Lock()
 	ctx, ok := m.accounts[accountID]
 	if !ok {
 		m.mu.Unlock()
+		logger.Warn("[Logout] account not found in active accounts", "accountID", accountID)
 		return fmt.Errorf("account not found: %s", accountID)
 	}
 
 	if ctx.simulator != nil {
 		ctx.simulator.Stop()
+		logger.Info("[Logout] simulator stopped", "accountID", accountID)
 	}
 	if ctx.downloader != nil {
 		ctx.downloader.Stop()
+		logger.Info("[Logout] downloader stopped", "accountID", accountID)
+	}
+	if ctx.RealBot != nil {
+		logger.Info("[Logout] dumping hot reload storage before logout", "accountID", accountID)
+		ctx.RealBot.DumpHotReloadStorage()
 	}
 	if ctx.Bot != nil {
+		logger.Info("[Logout] calling Bot.Logout()", "accountID", accountID)
 		ctx.Bot.Logout()
 	}
 	ctx.Status = "offline"
@@ -935,7 +1069,7 @@ func (m *Manager) Logout(accountID string) error {
 		})
 	}
 
-	logger.Info("Account logged out", "account", accountID)
+	logger.Info("[Logout] completed", "account", accountID)
 	return nil
 }
 
@@ -1099,14 +1233,12 @@ func (m *Manager) RevokeMessage(accountID string, dbMsgID int64) error {
 func (m *Manager) MarkAsRead(accountID, conversationID string) {
 	m.mu.RLock()
 	ctx, ok := m.accounts[accountID]
-	m.mu.RUnlock()
-	if !ok || ctx.RealBot == nil {
-		return
-	}
-	if ctx.lastMsgPerConv == nil {
+	if !ok || ctx.RealBot == nil || ctx.lastMsgPerConv == nil {
+		m.mu.RUnlock()
 		return
 	}
 	rawMsg, exists := ctx.lastMsgPerConv[conversationID]
+	m.mu.RUnlock()
 	if !exists || rawMsg == nil {
 		return
 	}

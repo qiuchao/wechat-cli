@@ -18,9 +18,9 @@ data_file = "daemon/testing/testdata.json"
 message_interval = 30
 
 # 登录配置
+# hot reload session 数据自动存储在 main.db 中
 [login]
 hot_login_enabled = true            # 热登录：重启后免扫码
-hot_storage_file = "~/.wechat-cli/hot_storage.json"
 push_login_enabled = true           # PushLogin：利用已有会话免扫码
 desktop_mode = true                 # Desktop 模式（推荐开启）
 
