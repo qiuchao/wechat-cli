@@ -9,266 +9,216 @@
 │              可随时启停，不影响微信在线状态                     │
 └────────────────────────┬────────────────────────────────────┘
                          │ TCP + JSON-RPC 2.0
-                         │ localhost:8081
+                         │ localhost:8082 (生产) / 8081 (测试)
 ┌────────────────────────▼────────────────────────────────────┐
 │                      Daemon (Go)                            │
 │                    后台常驻服务                               │
-│  ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌───────────────┐  │
-│  │ Account  │ │ Message  │ │ Contact  │ │    Media      │  │
-│  │ Manager  │ │ Handler  │ │ Manager  │ │  Downloader   │  │
-│  └────┬─────┘ └────┬─────┘ └────┬─────┘ └───────┬───────┘  │
-│       │            │            │               │           │
-│  ┌────▼────────────▼────────────▼───────────────▼────────┐  │
-│  │                   Storage (SQLite)                    │  │
-│  │              main.db + accounts/{id}.db               │  │
+│  ┌──────────────┐ ┌──────────────┐ ┌──────────────────────┐  │
+│  │   account/   │ │    api/      │ │      wechat/         │  │
+│  │   Manager    │ │   Handler    │ │  RealBot + Storage   │  │
+│  └──────┬───────┘ └──────┬───────┘ └──────────┬───────────┘  │
+│         │               │                     │             │
+│  ┌──────▼───────────────▼─────────────────────▼──────────┐  │
+│  │                   storage/                             │  │
+│  │          main.db + accounts/{id}.db (SQLite WAL)      │  │
 │  └───────────────────────────────────────────────────────┘  │
-│       │                                                     │
-│  ┌────▼──────────────────────────────────────────────────┐  │
-│  │              openwechat / MockBot                     │  │
-│  │           (生产模式 / 测试模式 可切换)                  │  │
-│  └───────────────────────────────────────────────────────┘  │
+│         │                                                   │
+│  ┌──────▼───────────────────────────────────────────────┐  │
+│  │           openwechat (Web 模式) / MockBot             │  │
+│  │           + utf8SanitizingTransport (XML 修复)        │  │
+│  └──────────────────────────────────────────────────────┘  │
 └─────────────────────────────────────────────────────────────┘
 ```
 
 ## 2. Daemon 架构 (Go)
 
-Daemon 是核心服务，负责维持微信连接、处理消息、管理数据。
-
-### 2.1 模块划分
+### 2.1 实际目录结构
 
 ```
 daemon/
-├── main.go                 # 入口，初始化各模块
+├── main.go                 # 入口：初始化 DB、AccountManager、API Server
 ├── config/
-│   └── config.go           # 配置加载与管理
+│   └── config.go           # 配置加载（TOML），支持 config.prod.toml 自动发现
 ├── account/
-│   ├── manager.go          # 账号生命周期管理
-│   ├── login.go            # 登录流程（扫码/热登录/PushLogin）
-│   ├── bot_interface.go    # BotInterface 抽象接口
-│   └── bot_adapter.go      # openwechat Bot 适配器
-├── contact/
-│   └── manager.go          # 联系人/群组同步与管理
-├── group/
-│   └── manager.go          # 群组操作（成员管理、入群等）
-├── message/
-│   ├── handler.go          # 消息分发与处理（所有消息类型）
-│   ├── parser.go           # 消息解析（XML/JSON 提取）
-│   ├── recall.go           # 撤回消息处理
-│   ├── antirevoke.go       # 防撤回（保存被撤回消息）
-│   ├── autoreply.go        # 自动回复规则引擎
-│   ├── search.go           # FTS5 全文搜索
-│   └── export.go           # 聊天记录导出
-├── media/
-│   ├── manager.go          # 媒体管理总入口
-│   ├── downloader.go       # 并发下载器
-│   ├── image.go            # 图片处理（下载、缩略图）
-│   ├── voice.go            # 语音处理（下载、格式转换）
-│   ├── video.go            # 视频处理（下载、封面提取）
-│   └── file.go             # 文件处理
-├── storage/
-│   ├── database.go         # 数据库连接管理
-│   ├── schema_main.go      # 主数据库表结构
-│   └── schema_account.go   # 账号数据库表结构（含 FTS5）
+│   ├── manager.go          # 账号生命周期：Login/Logout/Restore/AutoRelogin
+│   └── bot_interface.go    # BotInterface 抽象（Login/Logout/IsAlive）
 ├── api/
-│   ├── server.go           # TCP 服务器
-│   ├── protocol.go         # JSON-RPC 2.0 协议处理
-│   ├── handler.go          # API 路由分发
-│   ├── account_handlers.go # 账号相关 API
-│   └── message_handlers.go # 消息相关 API
-├── notification/
-│   ├── manager.go          # 通知管理
-│   └── notifier.go         # 跨平台桌面通知
+│   ├── server.go           # TCP 服务器，帧编解码，客户端连接管理
+│   ├── protocol.go         # JSON-RPC 2.0 帧格式：Request/Response/Event
+│   └── handler.go          # 所有 RPC 方法路由与实现（40+ 方法）
+├── wechat/
+│   ├── realbot.go          # openwechat 封装：Login/LoginAutoOnly/消息回调
+│   ├── storage.go          # DBHotReloadStorage：会话数据存入 main.db
+│   ├── media.go            # MediaDownloader：并发异步媒体下载
+│   └── utf8transport.go    # HTTP Transport：修复 Web 模式 XML UTF-8 错误
+├── storage/
+│   ├── database.go         # DBManager：SQLite 连接管理（WAL + 连接池）
+│   └── schema.go           # 建表语句：main.db 和账号 DB 的完整 schema
+├── types/
+│   └── bot.go              # 公共类型：BotInterface、UserInfo
 ├── logger/
-│   └── logger.go           # 日志系统
-├── backup/
-│   └── manager.go          # 备份管理
-├── testing/                # 测试模块（非侵入式）
-│   ├── mockbot.go          # MockBot 实现
-│   ├── mockuser.go         # 模拟用户/联系人
-│   ├── mockmessage.go      # 模拟消息
-│   ├── testdata.go         # 测试数据管理
-│   ├── testdata.json       # 测试数据
-│   ├── message_simulator.go# 消息模拟器
-│   └── test_login.go       # 测试登录管理器
-└── web/                    # Web API（后续扩展）
-    ├── server.go
-    ├── auth.go
-    ├── handlers.go
-    └── websocket.go
+│   └── logger.go           # 日志系统（slog 封装）
+└── testing/
+    ├── mockbot.go          # MockBot：实现 BotInterface，无需真实微信
+    ├── simulator.go        # MessageSimulator：定时产生模拟消息
+    └── testdata.go         # 测试数据加载（testdata.json）
 ```
 
-### 2.2 核心接口设计
+### 2.2 核心接口
 
-#### BotInterface
-
-解耦真实微信 Bot 和测试 MockBot：
+#### BotInterface（`types/bot.go`）
 
 ```go
 type BotInterface interface {
     Login() error
-    Block() error
-    GetCurrentUser() (UserInterface, error)
-    SetMessageHandler(func(MessageInterface))
-    SetUUIDCallback(func(string))
+    GetCurrentUser() (UserInfo, error)
     Logout() error
+    IsAlive() bool
 }
 ```
 
-生产模式使用 `RealBotAdapter`（封装 openwechat），测试模式使用 `MockBot`，通过配置文件切换。
+生产模式：`wechat.RealBot`（封装 openwechat）  
+测试模式：`testing.MockBot`（不连接微信服务器）
 
-### 2.3 消息处理流水线
+#### AccountContext（`account/manager.go`）
+
+每个账号运行时状态，包含 Bot 实例、下载器、最后消息记录：
+
+```go
+type AccountContext struct {
+    ID        string
+    Name      string
+    Nickname  string
+    WxID      string
+    Status    string          // logging_in / online / offline / reconnecting / login_failed
+    Bot       BotInterface
+    RealBot   *wechat.RealBot
+    downloader *wechat.MediaDownloader
+    lastMsgPerConv map[string]*openwechat.Message
+}
+```
+
+### 2.3 登录流程
 
 ```
-openwechat 消息回调
+account.login RPC
         │
         ▼
-  MessageHandler.Handle(msg)
+realLogin()  → 异步启动 goroutine，立即返回 account_id
         │
-        ├── 解析消息类型（Text/Image/Voice/Video/Location/Card/...）
-        ├── 解析发送者（好友/群组/群内成员）
-        ├── 保存到数据库
-        ├── 触发媒体下载（图片/语音/视频/文件）
-        ├── 检查防撤回（IsRecalled → 保存原消息）
-        ├── 检查自动回复规则
-        ├── 更新会话列表（最后一条消息、未读数）
-        └── 推送给已连接的 TUI 客户端
+        ▼ (goroutine)
+RealBot.Login()
+        │
+        ├── 1. 检查 DBHotReloadStorage.HasData()
+        │        ├── 有数据 → PushLogin (DoNothingBotLoginOption)
+        │        │                └── 成功 → 登录完成
+        │        └── 无数据 → 跳过
+        │
+        ├── 2. HotLogin (DoNothingBotLoginOption)
+        │        └── 成功 → 登录完成
+        │
+        └── 3. 扫码登录（QR Code）
+                 ├── UUIDCallback → 广播 event.login_qrcode → TUI 显示二维码
+                 ├── ScanCallBack → 广播 event.login_scanned
+                 └── LoginCallBack → 广播 event.login_confirmed
+                          └── bot.Login() 返回
+                                   └── OnLogin → 保存会话、同步联系人、广播 online
 ```
 
-### 2.4 API 设计 (JSON-RPC 2.0)
+断线后自动重连（指数退避，最多 3 次）：
 
-TUI 通过 TCP 连接 Daemon，使用 JSON-RPC 2.0 协议通信。
+```
+OnLogout 触发
+        │
+        ▼
+DumpHotReloadStorage() → 保存会话
+        │
+        ▼
+attemptAutoRelogin() → goroutine（3 次重试：5s / 15s / 30s）
+        │
+        └── RealBot.LoginAutoOnly()
+                 ├── PushLogin → 成功 → online
+                 └── HotLogin → 成功 → online
+                          └── 全部失败 → 状态改为 offline
+```
 
-#### 账号管理
-| 方法 | 说明 |
-|------|------|
-| `account.login` | 登录（返回二维码 URL） |
-| `account.logout` | 登出 |
-| `account.list` | 账号列表 |
-| `account.status` | 账号状态 |
+### 2.4 消息处理流水线
 
-#### 联系人
-| 方法 | 说明 |
-|------|------|
-| `contact.friends` | 好友列表 |
-| `contact.groups` | 群组列表 |
-| `contact.group_members` | 群成员列表 |
-| `contact.search` | 搜索联系人 |
-| `contact.detail` | 用户详情 |
-| `contact.set_remark` | 设置好友备注 |
-| `contact.agree_friend` | 同意好友请求 |
+```
+openwechat 消息回调 (handleMessage)
+        │
+        ▼ (panic recover 保护)
+convertMessage()
+        │
+        ├── 判断消息类型（text/image/voice/video/file/emoticon/
+        │               card/location/redpacket/transfer/tickle/
+        │               recalled/article/voip/group_rename/friend_add/system）
+        ├── 解析发送者（个人 / 群内成员）
+        └── 填充 WeChatMessage 结构
+                │
+                ▼
+handleRealMessage() (panic recover 保护)
+        │
+        ├── 保存消息到 messages 表
+        ├── UPSERT conversation（更新 last_message / unread_count）
+        ├── 检查自动回复规则（auto_replies 表）
+        ├── 触发媒体异步下载（MediaDownloader）
+        ├── 广播 event.new_message → 已连接 TUI 客户端
+        └── 广播 event.conversation_updated
+```
 
-#### 会话
-| 方法 | 说明 |
-|------|------|
-| `conversation.list` | 会话列表 |
-| `conversation.messages` | 获取消息历史 |
-| `conversation.mark_read` | 标记已读 |
+### 2.5 Web 模式 UTF-8 修复
 
-#### 消息
-| 方法 | 说明 |
-|------|------|
-| `message.send_text` | 发送文本 |
-| `message.send_image` | 发送图片 |
-| `message.send_video` | 发送视频 |
-| `message.send_file` | 发送文件 |
-| `message.send_emoticon` | 发送表情 |
-| `message.revoke` | 撤回消息 |
-| `message.forward` | 转发消息 |
+`wechat/utf8transport.go` 实现了 `http.RoundTripper`，注入到 openwechat 的 HTTP Client：
 
-#### 搜索
-| 方法 | 说明 |
-|------|------|
-| `search.messages` | 全文搜索消息 |
-| `search.contacts` | 搜索联系人/群组 |
-
-#### 群组操作
-| 方法 | 说明 |
-|------|------|
-| `group.add_member` | 拉好友入群 |
-| `group.members` | 群成员列表 |
-
-#### 媒体
-| 方法 | 说明 |
-|------|------|
-| `media.download` | 下载媒体文件 |
-| `media.get_path` | 获取本地文件路径 |
-
-#### 推送事件（Daemon → TUI）
-| 事件 | 说明 |
-|------|------|
-| `event.new_message` | 新消息 |
-| `event.message_revoked` | 消息被撤回 |
-| `event.contact_update` | 联系人更新 |
-| `event.account_status` | 账号状态变化 |
-| `event.login_qrcode` | 登录二维码 |
-| `event.friend_request` | 好友请求 |
+- 拦截 Content-Type 含 `xml` / `text/plain` 的响应，以及 `webwxnewloginpage` 路径
+- 读取完整响应体，检测并替换无效 UTF-8 字节为 `?`
+- 修复 Web 模式下 "XML syntax error: invalid UTF-8" 登录失败问题
 
 ---
 
 ## 3. TUI 架构 (Rust)
 
-### 3.1 模块划分
+### 3.1 实际目录结构
 
 ```
 tui/src/
-├── main.rs              # 入口
-├── app.rs               # 应用状态管理
-├── config.rs            # TUI 配置
-├── connection.rs        # TCP 连接与 JSON-RPC 通信
-├── event.rs             # 事件循环（键盘+网络）
-├── commands.rs          # 命令系统（/login, /search 等）
-├── theme.rs             # 主题配色
-├── ui/
-│   ├── mod.rs           # UI 渲染总入口
-│   ├── conversations.rs # 左侧会话列表
-│   ├── chat.rs          # 右侧聊天区域
-│   ├── search.rs        # 搜索界面
-│   ├── help.rs          # 帮助界面
-│   ├── command_palette.rs # 命令面板
-│   ├── qrcode_display.rs # 二维码显示
-│   ├── file_selector.rs # 文件选择器
-│   ├── member_selector.rs # 群成员选择器（@提及）
-│   └── forward_selector.rs # 转发目标选择器
+├── main.rs              # 入口：连接 Daemon、事件循环、渲染
+├── app.rs               # 应用状态管理（App struct，所有业务逻辑）
+├── config.rs            # TUI 配置加载（tui.toml / tui.prod.toml）
+├── connection.rs        # TCP 连接与 JSON-RPC 帧收发
+├── event.rs             # 事件定义（键盘 / Daemon 推送）
+├── theme.rs             # 主题系统（内置 4 套 + 自定义 TOML）
+├── clipboard.rs         # 系统剪贴板支持
+└── ui/
+    ├── mod.rs           # UI 渲染总入口
+    ├── conversations.rs # 左侧会话列表面板
+    ├── chat.rs          # 右侧聊天区域（消息气泡、输入框）
+    ├── contacts.rs      # 联系人列表面板
+    ├── auto_reply.rs    # 自动回复管理面板
+    └── friend_requests.rs # 好友请求面板
 ```
 
-### 3.2 状态管理
-
-```rust
-struct App {
-    // 当前视图模式
-    view_mode: ViewMode,         // Conversations / Chat / Search / ...
-    
-    // 数据
-    conversations: Vec<Conversation>,
-    current_conversation: Option<String>,
-    messages: Vec<Message>,
-    contacts: Vec<Contact>,
-    
-    // 输入状态
-    input: InputState,
-    reply_to: Option<MessageId>,
-    
-    // 连接
-    daemon_connection: DaemonConnection,
-    
-    // 账号（预留多账号）
-    current_account: Option<AccountId>,
-    accounts: Vec<Account>,
-}
-```
-
-### 3.3 事件循环
+### 3.2 事件循环
 
 ```
-┌──────────┐     ┌──────────────┐     ┌──────────────┐
-│ 键盘事件  │────>│              │────>│  UI 渲染     │
-└──────────┘     │   事件循环    │     └──────────────┘
-                 │  (Event Loop) │
-┌──────────┐     │              │     ┌──────────────┐
-│ Daemon   │────>│              │────>│  状态更新     │
-│ 推送事件  │     └──────────────┘     └──────────────┘
-└──────────┘
+┌──────────┐     ┌──────────────────┐     ┌──────────────┐
+│ 键盘事件  │────>│                  │────>│  状态更新     │
+└──────────┘     │    main.rs       │     └──────┬───────┘
+                 │  (tokio 异步)    │            │
+┌──────────┐     │                  │     ┌──────▼───────┐
+│ Daemon   │────>│                  │────>│  UI 渲染     │
+│ 推送事件  │     └──────────────────┘     │  (Ratatui)   │
+└──────────┘                              └──────────────┘
 ```
+
+### 3.3 启动流程
+
+1. 连接 Daemon TCP（默认 `127.0.0.1:8082`）
+2. 调用 `account.list` 查询账号状态
+3. 若有 `online` 账号 → 直接进入主界面，加载会话列表
+4. 若无在线账号 → 调用 `account.login` → 等待 `event.login_qrcode` 事件显示二维码
+5. 监听 `event.account_status` 处理重连/离线/登录失败状态变化
 
 ---
 
@@ -276,21 +226,23 @@ struct App {
 
 ### 4.1 目录结构
 
+生产环境（`config.prod.toml`）：
 ```
-~/.wechat-cli/
-├── config.toml                 # 用户配置
-├── main.db                     # 主数据库（含热登录会话数据）
-├── accounts/
-│   └── {account_id}.db         # 每个账号独立数据库
-└── media/
-    └── {account_id}/
-        ├── images/             # 图片（按哈希前缀分片）
-        │   └── thumbs/         # 缩略图
-        ├── voices/             # 语音
-        ├── videos/             # 视频
-        │   └── thumbs/         # 视频封面
-        └── files/              # 文件附件
+~/.wechat-cli-prod/
+├── main.db                     # 主数据库
+└── accounts/
+    └── {account_id}.db         # 每个账号独立数据库
 ```
+
+测试环境（`config.test.toml`）：
+```
+data/test/
+├── main.db
+└── accounts/
+    └── {account_id}.db
+```
+
+媒体文件存放在配置的 `media.download_dir`（生产默认 `~/.wechat-cli-prod/media`）。
 
 ### 4.2 主数据库 (main.db)
 
@@ -298,10 +250,10 @@ struct App {
 -- 账号信息
 CREATE TABLE accounts (
     id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
+    name TEXT,
     nickname TEXT,
     wxid TEXT,
-    status TEXT DEFAULT 'offline',  -- online/offline/expired
+    status TEXT DEFAULT 'offline',   -- logging_in/online/offline/reconnecting/login_failed
     avatar_url TEXT,
     last_login_at TIMESTAMP,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
@@ -312,45 +264,47 @@ CREATE TABLE settings (
     key TEXT PRIMARY KEY,
     value TEXT
 );
+
+-- 热登录会话数据（替代文件存储，多账号统一管理）
+CREATE TABLE hot_reload_storage (
+    account_id TEXT PRIMARY KEY,
+    data BLOB,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
 ```
 
 ### 4.3 账号数据库 ({account_id}.db)
 
 ```sql
--- 联系人
+-- 联系人（含好友/群组/公众号）
 CREATE TABLE contacts (
-    id TEXT PRIMARY KEY,          -- user.ID()
-    username TEXT,                -- 当前会话 UserName
+    id TEXT PRIMARY KEY,
+    username TEXT,
     nickname TEXT,
     remark_name TEXT,
     avatar_url TEXT,
-    type TEXT,                    -- friend/group/mp
-    sex INTEGER,
+    type TEXT,                    -- friend/group/official
+    signature TEXT,
+    sex INTEGER DEFAULT 0,
     province TEXT,
     city TEXT,
-    signature TEXT,
-    updated_at TIMESTAMP
+    country TEXT,
+    star INTEGER DEFAULT 0,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
--- 群成员
-CREATE TABLE group_members (
-    group_id TEXT,
-    user_id TEXT,
-    display_name TEXT,
-    PRIMARY KEY (group_id, user_id)
-);
-
--- 会话
+-- 会话列表
 CREATE TABLE conversations (
-    id TEXT PRIMARY KEY,          -- 联系人 ID
+    id TEXT PRIMARY KEY,
     display_name TEXT,
     type TEXT,                    -- private/group
     last_message TEXT,
     last_message_at TIMESTAMP,
     unread_count INTEGER DEFAULT 0,
     is_pinned INTEGER DEFAULT 0,
+    is_muted INTEGER DEFAULT 0,
     draft TEXT,
-    updated_at TIMESTAMP
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
 -- 消息
@@ -359,74 +313,82 @@ CREATE TABLE messages (
     conversation_id TEXT NOT NULL,
     sender_id TEXT,
     sender_name TEXT,
-    msg_type TEXT,                -- text/image/voice/video/location/card/
-                                 -- file/emoticon/system/transfer/redpacket/
-                                 -- tickle/friend_request/join_group
+    msg_type TEXT,                -- text/image/voice/video/file/emoticon/
+                                 -- card/location/redpacket/transfer/tickle/
+                                 -- recalled/article/voip/group_rename/friend_add/system
     content TEXT,
-    raw_content TEXT,             -- 原始消息内容
-    media_url TEXT,               -- 媒体文件远程 URL
-    media_local_path TEXT,        -- 媒体文件本地路径
-    reply_to_id INTEGER,          -- 引用回复目标消息 ID
+    media_url TEXT,
+    media_local_path TEXT,
+    reply_to_id INTEGER,
     is_from_self INTEGER DEFAULT 0,
     is_revoked INTEGER DEFAULT 0,
-    revoked_at TIMESTAMP,
-    revoked_original TEXT,        -- 撤回前的原始内容
-    extra_data TEXT,              -- JSON 扩展字段（名片信息、位置信息等）
-    send_status TEXT DEFAULT 'sent', -- sending/sent/failed
+    original_content TEXT,        -- 撤回前的原始内容
+    extra_data TEXT,              -- JSON 扩展字段
+    send_status TEXT DEFAULT 'sent', -- sent/failed
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE INDEX idx_messages_conversation ON messages(conversation_id, created_at);
-CREATE INDEX idx_messages_sender ON messages(sender_id);
+CREATE INDEX idx_messages_conversation ON messages(conversation_id);
+CREATE INDEX idx_messages_created_at ON messages(created_at);
 
--- FTS5 全文搜索
+-- FTS5 全文搜索（编译时启用 -tags fts5）
 CREATE VIRTUAL TABLE messages_fts USING fts5(
     content,
-    content=messages,
-    content_rowid=id
+    content='messages',
+    content_rowid='id'
 );
-
--- FTS5 同步触发器
-CREATE TRIGGER messages_fts_insert AFTER INSERT ON messages BEGIN
-    INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
-END;
-
-CREATE TRIGGER messages_fts_delete AFTER DELETE ON messages BEGIN
-    INSERT INTO messages_fts(messages_fts, rowid, content)
-    VALUES('delete', old.id, old.content);
-END;
 
 -- 媒体元数据
 CREATE TABLE media (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     message_id INTEGER,
     type TEXT,                    -- image/voice/video/file
-    original_name TEXT,
     local_path TEXT,
     file_size INTEGER,
-    mime_type TEXT,
-    width INTEGER,
-    height INTEGER,
-    duration INTEGER,             -- 语音/视频时长（秒）
-    thumbnail_path TEXT,
-    download_status TEXT DEFAULT 'pending', -- pending/downloading/done/failed
+    download_status TEXT DEFAULT 'pending', -- pending/done/failed
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- 好友请求
+CREATE TABLE friend_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    from_id TEXT NOT NULL,
+    from_name TEXT,
+    from_avatar TEXT,
+    hello_msg TEXT,
+    status TEXT DEFAULT 'pending', -- pending/agreed/rejected
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
 -- 自动回复规则
-CREATE TABLE auto_reply_rules (
+CREATE TABLE auto_replies (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT,
+    pattern TEXT NOT NULL,
+    reply TEXT NOT NULL,
+    match_type TEXT DEFAULT 'keyword', -- keyword/prefix/exact/regex
+    reply_type TEXT DEFAULT 'text',    -- text/image/file
     enabled INTEGER DEFAULT 1,
-    trigger_type TEXT,            -- keyword/regex/time/sender
-    trigger_value TEXT,
-    reply_type TEXT,              -- text/image/file
-    reply_content TEXT,
-    delay_seconds INTEGER DEFAULT 0,
-    priority INTEGER DEFAULT 0,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
+
+-- 免打扰设置（单行）
+CREATE TABLE dnd_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    enabled INTEGER DEFAULT 0,
+    start_time TEXT DEFAULT '23:00',
+    end_time TEXT DEFAULT '07:00'
+);
+
+-- 按会话的通知设置
+CREATE TABLE notification_settings (
+    conversation_id TEXT PRIMARY KEY,
+    notify_mode TEXT DEFAULT 'default',
+    sound_enabled INTEGER DEFAULT 1,
+    preview_enabled INTEGER DEFAULT 1
+);
 ```
+
+SQLite 配置：`WAL` 日志模式 + `busy_timeout=5000` + `_synchronous=NORMAL` + `SetMaxOpenConns(1)`（单写者）。
 
 ---
 
@@ -434,50 +396,156 @@ CREATE TABLE auto_reply_rules (
 
 ### 5.1 传输层
 
-TCP 连接，帧格式：
+TCP 连接，帧格式（`api/protocol.go`）：
 
 ```
-[4 bytes: payload length (big-endian)] [payload (JSON)]
+[4 bytes: payload length (big-endian uint32)] [payload (JSON)]
 ```
 
 ### 5.2 JSON-RPC 2.0
 
-请求：
+请求（TUI → Daemon）：
 ```json
 {
     "jsonrpc": "2.0",
     "id": 1,
     "method": "message.send_text",
     "params": {
+        "account_id": "acc_default",
         "conversation_id": "xxx",
         "content": "你好"
     }
 }
 ```
 
-响应：
+成功响应：
 ```json
 {
     "jsonrpc": "2.0",
     "id": 1,
     "result": {
-        "message_id": 123,
-        "sent_at": "2026-03-16T14:30:00+08:00"
+        "message_id": 123
     }
 }
 ```
 
-推送事件（无 id 字段）：
+错误响应：
+```json
+{
+    "jsonrpc": "2.0",
+    "id": 1,
+    "error": {
+        "code": -32000,
+        "message": "account not found"
+    }
+}
+```
+
+推送事件（Daemon → TUI，无 `id` 字段）：
 ```json
 {
     "jsonrpc": "2.0",
     "method": "event.new_message",
     "params": {
-        "conversation_id": "xxx",
+        "account_id": "acc_default",
         "message": { ... }
     }
 }
 ```
+
+### 5.3 完整 RPC 方法列表
+
+#### 账号管理
+| 方法 | 说明 |
+|------|------|
+| `ping` | 心跳检测 |
+| `account.login` | 登录（异步，二维码通过事件推送） |
+| `account.logout` | 登出 |
+| `account.list` | 账号列表 |
+| `account.switch` | 切换当前账号 |
+| `login.config` | 查询登录配置（模式/存储方式等） |
+| `session.dump` | 手动保存热登录会话数据 |
+
+#### 会话
+| 方法 | 说明 |
+|------|------|
+| `conversation.list` | 会话列表 |
+| `conversation.messages` | 消息历史（分页，`before_id` 参数） |
+| `conversation.mark_read` | 标记已读 |
+| `conversation.save_draft` | 保存草稿 |
+| `conversation.info` | 会话统计（消息数、类型分布等） |
+| `conversation.pin` | 置顶/取消置顶 |
+| `conversation.mute` | 静音/取消静音 |
+
+#### 消息
+| 方法 | 说明 |
+|------|------|
+| `message.send_text` | 发送文本（支持 `reply_to_id`） |
+| `message.send_image` | 发送图片 |
+| `message.send_file` | 发送文件 |
+| `message.send_video` | 发送视频 |
+| `message.send_emoticon` | 发送表情（md5 或文件路径） |
+| `message.revoke` | 撤回消息 |
+| `message.retry` | 重发失败消息 |
+| `message.batch_send` | 批量发送（群发） |
+| `message.search` | 全文搜索（FTS5 + 过滤条件） |
+| `message.export` | 导出聊天记录（json/html/csv） |
+
+#### 联系人
+| 方法 | 说明 |
+|------|------|
+| `contact.list` | 联系人列表（好友/群/公众号） |
+| `contact.members` | 群内发言过的成员 |
+| `contact.group_members_full` | 群成员完整列表 |
+| `contact.set_remark` | 设置好友备注 |
+| `contact.save_avatar` | 下载保存头像 |
+| `contact.pin` | 置顶联系人 |
+
+#### 好友请求
+| 方法 | 说明 |
+|------|------|
+| `friend_request.list` | 好友请求列表 |
+| `friend_request.agree` | 同意好友请求 |
+| `friend_request.reject` | 拒绝好友请求 |
+
+#### 群组
+| 方法 | 说明 |
+|------|------|
+| `group.invite` | 拉好友入群 |
+| `group.create` | 创建群组 |
+
+#### 自动回复
+| 方法 | 说明 |
+|------|------|
+| `auto_reply.list` | 自动回复规则列表 |
+| `auto_reply.add` | 新增规则 |
+| `auto_reply.delete` | 删除规则 |
+| `auto_reply.toggle` | 启用/禁用规则 |
+
+#### 通知与免打扰
+| 方法 | 说明 |
+|------|------|
+| `notification.get` | 获取会话通知设置 |
+| `notification.set` | 设置会话通知偏好 |
+| `dnd.get` | 获取免打扰设置 |
+| `dnd.set` | 设置免打扰时段 |
+
+#### 其他
+| 方法 | 说明 |
+|------|------|
+| `emoji.list` | 获取所有内置表情名称（108 个） |
+
+### 5.4 推送事件（Daemon → TUI）
+
+| 事件 | 说明 |
+|------|------|
+| `event.login_qrcode` | 登录二维码 URL |
+| `event.login_scanned` | 用户已扫码 |
+| `event.login_confirmed` | 用户已在手机确认 |
+| `event.account_status` | 账号状态变化（online/offline/reconnecting/login_failed） |
+| `event.new_message` | 新消息 |
+| `event.conversation_updated` | 会话更新（最后消息、未读数） |
+| `event.friend_request` | 新好友请求 |
 
 ---
 
@@ -485,44 +553,30 @@ TCP 连接，帧格式：
 
 ### 6.1 设计原则
 
-- 完全非侵入式：通过配置开关和接口注入
-- 生产代码零修改：测试逻辑通过 `if cfg.Testing.Enabled` 分支隔离
+- 完全非侵入式：通过 `cfg.Testing.Enabled` 分支切换，生产代码零修改
 - 独立数据目录：`data/test/` 与生产数据隔离
+- MockBot 实现 `BotInterface`，无需连接微信服务器
 
 ### 6.2 模式切换
 
 ```
-config.toml                    config.test.toml
-┌──────────────────┐           ┌──────────────────┐
-│ [testing]        │           │ [testing]        │
-│ enabled = false  │           │ enabled = true   │
-└────────┬─────────┘           └────────┬─────────┘
-         │                              │
-         ▼                              ▼
-   RealBotAdapter                   MockBot
-   (openwechat)                (模拟数据，零风险)
+config.prod.toml              config.test.toml
+┌──────────────────┐          ┌──────────────────┐
+│ [testing]        │          │ [testing]        │
+│ enabled = false  │          │ enabled = true   │
+│ port = 8082      │          │ port = 8081      │
+└────────┬─────────┘          └────────┬─────────┘
+         │                             │
+         ▼                             ▼
+   wechat.RealBot               testing.MockBot
+   (openwechat Web 模式)        (模拟数据，零风险)
+   utf8SanitizingTransport
+   DBHotReloadStorage
 ```
 
 ### 6.3 MockBot 能力
 
-- 模拟二维码登录（自动完成）
-- 模拟联系人/群组列表（来自 testdata.json）
-- 定时发送模拟消息（可配置间隔）
-- 消息发送记录到日志（不连接微信服务器）
-- 覆盖所有消息类型的模拟
-
----
-
-## 7. 后续 Web 扩展预留
-
-当前架构已预留 Web 扩展能力：
-
-```
-daemon/web/
-├── server.go       # HTTP 服务器 (Gin)
-├── auth.go         # JWT 认证
-├── handlers.go     # REST API 处理
-└── websocket.go    # WebSocket 实时推送
-```
-
-Web 客户端复用 Daemon 的全部业务逻辑，只需实现 HTTP/WebSocket API 层。TUI 使用 TCP + JSON-RPC，Web 使用 HTTP REST + WebSocket，共享同一套后端服务。
+- 模拟扫码登录（`auto_login = true` 时自动完成）
+- 模拟联系人/群组数据（来自 `testdata.json`）
+- `MessageSimulator` 定时发送模拟消息（可配置间隔，默认 15 秒）
+- 消息发送只记录日志，不连接微信服务器
