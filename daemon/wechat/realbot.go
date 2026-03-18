@@ -3,6 +3,7 @@ package wechat
 import (
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sync"
@@ -81,78 +82,88 @@ func NewRealBot(cfg *config.Config) *RealBot {
 	}
 }
 
-func (b *RealBot) createBot() *openwechat.Bot {
-	if b.cfg.Login.DesktopMode {
-		return openwechat.DefaultBot(openwechat.Desktop)
-	}
-	return openwechat.DefaultBot()
+func (b *RealBot) SetStorage(s openwechat.HotReloadStorage) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.storage = s
 }
 
-func (b *RealBot) Login() error {
+func (b *RealBot) createBot() *openwechat.Bot {
+	var bot *openwechat.Bot
+	if b.cfg.Login.DesktopMode {
+		bot = openwechat.DefaultBot(openwechat.Desktop)
+	} else {
+		bot = openwechat.DefaultBot()
+	}
+	// Inject UTF-8 sanitizing transport to fix XML parse errors in Web mode.
+	// Web mode login responses may contain invalid UTF-8 bytes that cause
+	// Go's xml.Decoder to fail.
+	if httpClient := bot.Caller.Client.HTTPClient(); httpClient != nil {
+		transport := httpClient.Transport
+		if transport == nil {
+			transport = http.DefaultTransport
+		}
+		httpClient.Transport = &utf8SanitizingTransport{wrapped: transport}
+		logger.Debug("[createBot] UTF-8 sanitizing transport injected")
+	}
+	return bot
+}
+
+// LoginAutoOnly attempts Push/Hot login only, never falls back to QR scan.
+// Used for background auto-reconnection.
+func (b *RealBot) LoginAutoOnly() error {
+	logger.Info("[LoginAutoOnly] starting auto-only login", "hasStorage", b.storage != nil)
+
 	b.mu.Lock()
 	bot := b.createBot()
 	b.bot = bot
 	b.mu.Unlock()
 
-	bot.UUIDCallback = func(uuid string) {
-		// GetQrcodeUrl 返回的是展示二维码图片的网页 (qrcode/xxx)，
-		// 微信扫码识别的是登录链接 (l/xxx)，TUI 需要后者来生成 QR 码。
-		loginURL := "https://login.weixin.qq.com/l/" + uuid
-		logger.Info("QR code login URL generated", "url", loginURL)
-		if b.OnQrCode != nil {
-			b.OnQrCode(loginURL)
-		}
-	}
-
-	bot.ScanCallBack = func(_ openwechat.CheckLoginResponse) {
-		logger.Info("QR code scanned, waiting for confirmation")
-		if b.OnScanned != nil {
-			b.OnScanned()
-		}
-	}
-
-	bot.LoginCallBack = func(_ openwechat.CheckLoginResponse) {
-		logger.Info("Login confirmed")
-		if b.OnConfirmed != nil {
-			b.OnConfirmed()
-		}
-	}
-
 	bot.MessageHandler = b.handleMessage
 
-	hotStoragePath := b.resolveHotStoragePath()
-
-	if b.cfg.Login.HotLoginEnabled && hotStoragePath != "" {
-		storage, err := NewFileHotReloadStorage(hotStoragePath)
-		if err == nil {
-			b.storage = storage
-		} else {
-			logger.Warn("Failed to create hot reload storage, will use normal login", "err", err)
-		}
+	if b.storage == nil {
+		logger.Warn("[LoginAutoOnly] no hot reload storage available")
+		return fmt.Errorf("no hot reload storage, cannot auto-login")
 	}
+
+	storageHasData := false
+	if dbStorage, ok := b.storage.(*DBHotReloadStorage); ok && dbStorage != nil {
+		storageHasData = dbStorage.HasData()
+	}
+	if !storageHasData {
+		logger.Warn("[LoginAutoOnly] storage has no data, cannot auto-login")
+		return fmt.Errorf("no stored session data, cannot auto-login")
+	}
+	logger.Info("[LoginAutoOnly] storage has data, proceeding")
 
 	var loginErr error
-	if b.storage != nil && b.cfg.Login.PushLoginEnabled {
-		logger.Info("Attempting push login (no QR scan needed)")
+	if b.cfg.Login.PushLoginEnabled {
+		logger.Info("[LoginAutoOnly] attempting push login...")
 		loginErr = bot.PushLogin(b.storage, openwechat.NewRetryLoginOption())
 		if loginErr != nil {
-			logger.Warn("Push login failed, falling back to hot login", "err", loginErr)
-			loginErr = bot.HotLogin(b.storage, openwechat.NewRetryLoginOption())
+			logger.Warn("[LoginAutoOnly] push login failed", "err", loginErr)
+		} else {
+			logger.Info("[LoginAutoOnly] push login succeeded")
 		}
-	} else if b.storage != nil && b.cfg.Login.HotLoginEnabled {
-		logger.Info("Attempting hot login")
+	}
+	if loginErr != nil && b.cfg.Login.HotLoginEnabled {
+		logger.Info("[LoginAutoOnly] attempting hot login...")
 		loginErr = bot.HotLogin(b.storage, openwechat.NewRetryLoginOption())
-	} else {
-		logger.Info("Using standard QR code login")
-		loginErr = bot.Login()
+		if loginErr != nil {
+			logger.Warn("[LoginAutoOnly] hot login failed", "err", loginErr)
+		} else {
+			logger.Info("[LoginAutoOnly] hot login succeeded")
+		}
 	}
-
 	if loginErr != nil {
-		return fmt.Errorf("wechat login: %w", loginErr)
+		logger.Error("[LoginAutoOnly] all auto login methods failed", "err", loginErr)
+		return fmt.Errorf("auto re-login failed: %w", loginErr)
 	}
 
+	logger.Info("[LoginAutoOnly] login successful, getting current user...")
 	self, err := bot.GetCurrentUser()
 	if err != nil {
+		logger.Error("[LoginAutoOnly] failed to get current user after login", "err", err)
 		return fmt.Errorf("get current user: %w", err)
 	}
 
@@ -167,17 +178,138 @@ func (b *RealBot) Login() error {
 		WxID:     self.UserName,
 	}
 
-	logger.Info("WeChat login successful", "nickname", self.NickName, "username", self.UserName)
+	logger.Info("[LoginAutoOnly] completed", "nickname", self.NickName, "username", self.UserName)
 	if b.OnLogin != nil {
 		b.OnLogin(userInfo)
 	}
 
 	go func() {
+		logger.Info("[LoginAutoOnly] bot.Block() started, waiting for session end")
 		bot.Block()
 		b.mu.Lock()
 		b.alive = false
 		b.mu.Unlock()
-		logger.Info("WeChat bot session ended")
+		logger.Info("[LoginAutoOnly] bot session ended (Block returned)")
+		if b.OnLogout != nil {
+			b.OnLogout()
+		}
+	}()
+
+	return nil
+}
+
+func (b *RealBot) Login() error {
+	logger.Info("[Login] starting login flow", "hasStorage", b.storage != nil,
+		"pushEnabled", b.cfg.Login.PushLoginEnabled, "hotEnabled", b.cfg.Login.HotLoginEnabled,
+		"desktopMode", b.cfg.Login.DesktopMode)
+
+	b.mu.Lock()
+	bot := b.createBot()
+	b.bot = bot
+	b.mu.Unlock()
+
+	bot.MessageHandler = b.handleMessage
+
+	loggedIn := false
+
+	storageHasData := false
+	if dbStorage, ok := b.storage.(*DBHotReloadStorage); ok && dbStorage != nil {
+		storageHasData = dbStorage.HasData()
+		logger.Info("[Login] checked storage data", "hasData", storageHasData)
+	}
+
+	if storageHasData && b.cfg.Login.PushLoginEnabled {
+		logger.Info("[Login] step 1: attempting push login (no QR)...")
+		if err := bot.PushLogin(b.storage, openwechat.NewRetryLoginOption()); err == nil {
+			logger.Info("[Login] push login succeeded")
+			loggedIn = true
+		} else {
+			logger.Warn("[Login] push login failed", "err", err)
+		}
+	} else {
+		logger.Info("[Login] step 1: push login skipped", "storageHasData", storageHasData, "pushEnabled", b.cfg.Login.PushLoginEnabled)
+	}
+
+	if !loggedIn && storageHasData && b.cfg.Login.HotLoginEnabled {
+		logger.Info("[Login] step 2: attempting hot login...")
+		if err := bot.HotLogin(b.storage, openwechat.NewRetryLoginOption()); err == nil {
+			logger.Info("[Login] hot login succeeded")
+			loggedIn = true
+		} else {
+			logger.Warn("[Login] hot login failed", "err", err)
+		}
+	} else if !loggedIn {
+		logger.Info("[Login] step 2: hot login skipped", "storageHasData", storageHasData, "hotEnabled", b.cfg.Login.HotLoginEnabled)
+	}
+
+	if !loggedIn {
+		logger.Info("[Login] step 3: falling back to QR code login, creating new bot instance")
+		bot = b.createBot()
+		b.mu.Lock()
+		b.bot = bot
+		b.mu.Unlock()
+
+		bot.UUIDCallback = func(uuid string) {
+			loginURL := "https://login.weixin.qq.com/l/" + uuid
+			logger.Info("[Login] QR code URL generated", "url", loginURL)
+			if b.OnQrCode != nil {
+				logger.Info("[Login] broadcasting QR code to TUI via OnQrCode callback")
+				b.OnQrCode(loginURL)
+			}
+		}
+		bot.ScanCallBack = func(_ openwechat.CheckLoginResponse) {
+			logger.Info("[Login] QR code scanned by user, waiting for phone confirmation")
+			if b.OnScanned != nil {
+				b.OnScanned()
+			}
+		}
+		bot.LoginCallBack = func(_ openwechat.CheckLoginResponse) {
+			logger.Info("[Login] user confirmed login on phone")
+			if b.OnConfirmed != nil {
+				b.OnConfirmed()
+			}
+		}
+		bot.MessageHandler = b.handleMessage
+
+		logger.Info("[Login] calling bot.Login(), waiting for QR scan...")
+		if err := bot.Login(); err != nil {
+			logger.Error("[Login] QR code login failed", "err", err)
+			return fmt.Errorf("wechat login: %w", err)
+		}
+		logger.Info("[Login] QR code login completed successfully")
+	}
+
+	logger.Info("[Login] getting current user info...")
+	self, err := bot.GetCurrentUser()
+	if err != nil {
+		logger.Error("[Login] failed to get current user after successful login", "err", err)
+		return fmt.Errorf("get current user: %w", err)
+	}
+
+	b.mu.Lock()
+	b.self = self
+	b.alive = true
+	b.mu.Unlock()
+
+	userInfo := types.UserInfo{
+		ID:       self.UserName,
+		Nickname: self.NickName,
+		WxID:     self.UserName,
+	}
+
+	logger.Info("[Login] login successful", "nickname", self.NickName, "username", self.UserName)
+	if b.OnLogin != nil {
+		logger.Info("[Login] invoking OnLogin callback")
+		b.OnLogin(userInfo)
+	}
+
+	go func() {
+		logger.Info("[Login] bot.Block() started, monitoring session")
+		bot.Block()
+		b.mu.Lock()
+		b.alive = false
+		b.mu.Unlock()
+		logger.Info("[Login] bot session ended (Block returned)")
 		if b.OnLogout != nil {
 			b.OnLogout()
 		}
@@ -596,9 +728,16 @@ func (b *RealBot) PinUser(username string, pin bool) error {
 func (b *RealBot) DumpHotReloadStorage() error {
 	bot := b.GetBot()
 	if bot == nil {
+		logger.Warn("[DumpHotReload] skipped: bot is nil (not logged in)")
 		return fmt.Errorf("not logged in")
 	}
-	return bot.DumpHotReloadStorage()
+	logger.Info("[DumpHotReload] saving session data...")
+	if err := bot.DumpHotReloadStorage(); err != nil {
+		logger.Error("[DumpHotReload] failed to save", "err", err)
+		return err
+	}
+	logger.Info("[DumpHotReload] session data saved successfully")
+	return nil
 }
 
 // ParseCardMessage parses a card (business card) message.
@@ -730,6 +869,8 @@ func (b *RealBot) handleMessage(msg *openwechat.Message) {
 
 	wcMsg := b.convertMessage(msg)
 	if wcMsg != nil {
+		logger.Debug("[Message] received", "type", wcMsg.MsgType, "from", wcMsg.SenderNickname,
+			"isGroup", wcMsg.IsGroup, "isSelf", wcMsg.IsSelf, "convID", wcMsg.FromUserName)
 		b.OnMessage(wcMsg)
 	}
 }
@@ -758,6 +899,9 @@ func (b *RealBot) convertMessage(msg *openwechat.Message) *WeChatMessage {
 	if msg.IsSendByGroup() {
 		wcMsg.IsGroup = true
 		wcMsg.GroupID = msg.FromUserName
+		if wcMsg.IsSelf {
+			wcMsg.GroupID = msg.ToUserName
+		}
 		if sender != nil {
 			wcMsg.GroupName = sender.NickName
 		}
@@ -765,6 +909,9 @@ func (b *RealBot) convertMessage(msg *openwechat.Message) *WeChatMessage {
 		if err == nil {
 			wcMsg.SenderID = senderInGroup.UserName
 			wcMsg.SenderNickname = senderInGroup.NickName
+			if self != nil {
+				wcMsg.IsSelf = senderInGroup.UserName == self.UserName
+			}
 		}
 	}
 
@@ -865,16 +1012,3 @@ func (b *RealBot) convertMessage(msg *openwechat.Message) *WeChatMessage {
 	return wcMsg
 }
 
-func (b *RealBot) resolveHotStoragePath() string {
-	p := b.cfg.Login.HotStorageFile
-	if p == "" {
-		return ""
-	}
-	p = config.ExpandPath(p)
-	dir := filepath.Dir(p)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		logger.Error("Failed to create hot storage dir", "dir", dir, "err", err)
-		return ""
-	}
-	return p
-}

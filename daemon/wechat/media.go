@@ -20,6 +20,7 @@ type MediaDownloader struct {
 	taskCh      chan *downloadTask
 	wg          sync.WaitGroup
 	stopCh      chan struct{}
+	stopOnce    sync.Once
 }
 
 type downloadTask struct {
@@ -61,9 +62,11 @@ func (md *MediaDownloader) start() {
 }
 
 func (md *MediaDownloader) Stop() {
-	close(md.stopCh)
-	md.wg.Wait()
-	logger.Info("Media downloader stopped")
+	md.stopOnce.Do(func() {
+		close(md.stopCh)
+		md.wg.Wait()
+		logger.Info("Media downloader stopped")
+	})
 }
 
 func (md *MediaDownloader) worker(id int) {

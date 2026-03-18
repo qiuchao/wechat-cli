@@ -28,6 +28,7 @@ cat /tmp/wechat-daemon.log
 
 - **不要**启动TUI（`make run-tui` 或 `./bin/wechat-tui`）
 - **不要**帮用户启动 TUI，只需告知用户自己运行 `make run-tui` 或 `./bin/wechat-tui`
+- **不要**在 git commit 备注末尾加 "Made-with: Cursor" 或任何工具署名
 
 ## TUI构建
 

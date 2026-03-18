@@ -184,21 +184,27 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
         if let Ok(result) = c.send_request("account.list", json!({})).await {
             if let Some(accounts) = result.get("accounts").and_then(|v| v.as_array()) {
-                if let Some(acc) = accounts.first() {
-                    app.account_id =
-                        acc.get("id").and_then(|v| v.as_str()).map(String::from);
-                    app.account_status = acc
-                        .get("status")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("unknown")
-                        .to_string();
+                if let Some(acc) = accounts.iter().find(|a| {
+                    a.get("status").and_then(|v| v.as_str()) == Some("online")
+                }).or_else(|| accounts.first()) {
+                    let status = acc.get("status").and_then(|v| v.as_str()).unwrap_or("unknown");
+                    if status == "online" {
+                        app.account_id =
+                            acc.get("id").and_then(|v| v.as_str()).map(String::from);
+                        app.account_status = status.to_string();
+                    }
                 }
             }
         }
 
-        if app.account_id.is_none() {
+        if app.account_id.is_none() || app.account_status != "online" {
+            let login_name = app.account_id.as_deref()
+                .and_then(|id| id.strip_prefix("acc_"))
+                .unwrap_or("default")
+                .to_string();
+            app.status_message = "正在登录...".to_string();
             match c
-                .send_request("account.login", json!({"name": "default"}))
+                .send_request("account.login", json!({"name": login_name}))
                 .await
             {
                 Ok(result) => {
@@ -212,14 +218,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             app.qrcode_status = "waiting".to_string();
                             app.status_message = "请用微信扫描二维码登录（Esc 关闭）".to_string();
                         } else {
-                            app.status_message = "正在登录（免扫码）...".to_string();
+                            app.status_message = "正在登录，等待二维码...".to_string();
                         }
                     } else {
-                        app.status_message = "正在登录...".to_string();
+                        app.status_message = "正在登录，等待二维码...".to_string();
                     }
                 }
                 Err(e) => {
-                    app.status_message = format!("登录失败: {}", e);
+                    if e.contains("超时") {
+                        app.status_message = "登录中，等待二维码...".to_string();
+                    } else {
+                        app.status_message = format!("登录失败: {}", e);
+                    }
                 }
             }
         }
@@ -2686,10 +2696,26 @@ fn handle_daemon_event(app: &mut App, method: &str, params: serde_json::Value) {
         "event.account_status" => {
             if let Some(status) = params.get("status").and_then(|v| v.as_str()) {
                 app.account_status = status.to_string();
-                if status == "online" {
-                    app.qrcode_text = None;
-                    app.status_message = "已登录".to_string();
-                    app.need_load_conversations = true;
+                match status {
+                    "online" => {
+                        app.qrcode_text = None;
+                        app.status_message = "已登录".to_string();
+                        app.need_load_conversations = true;
+                    }
+                    "reconnecting" => {
+                        app.status_message = "会话断开，正在自动重连...".to_string();
+                    }
+                    "offline" => {
+                        app.status_message = "已离线".to_string();
+                    }
+                    "login_failed" => {
+                        if let Some(err) = params.get("error").and_then(|v| v.as_str()) {
+                            app.status_message = format!("登录失败: {}", err);
+                        } else {
+                            app.status_message = "登录失败".to_string();
+                        }
+                    }
+                    _ => {}
                 }
             }
             if let Some(aid) = params.get("account_id").and_then(|v| v.as_str()) {
@@ -2739,6 +2765,11 @@ fn handle_daemon_event(app: &mut App, method: &str, params: serde_json::Value) {
             }
         }
         "event.login_qrcode" => {
+            if let Some(aid) = params.get("account_id").and_then(|v| v.as_str()) {
+                if app.account_id.is_none() {
+                    app.account_id = Some(aid.to_string());
+                }
+            }
             if let Some(url) = params.get("qrcode_url").and_then(|v| v.as_str()) {
                 app.qrcode_text = generate_qrcode_text(url);
                 app.qrcode_status = "waiting".to_string();
