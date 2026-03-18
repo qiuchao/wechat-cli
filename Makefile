@@ -1,6 +1,6 @@
 .PHONY: build build-daemon build-tui clean run-daemon run-tui fmt test deploy-prod
 
-PROD_DIR := $(HOME)/wechat-cli
+PROD_DIR := $(HOME)/Applications/wechat-cli
 
 build: build-daemon build-tui
 
