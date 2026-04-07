@@ -17,13 +17,13 @@ auto_login = false
 data_file = ""
 message_interval = 0
 
-# 登录配置：Web 模式，热登录 + PushLogin 免扫码
+# 登录配置：Desktop 模式（UOS Linux 桌面端），热登录 + PushLogin 免扫码
 # hot reload session 数据存储在 main.db 的 hot_reload_storage 表中
-# 注意：不要用 Desktop 模式，会被微信检测为异常登录
+# 此账号已被限制 Web 版登录，必须使用 Desktop 模式
 [login]
 hot_login_enabled = true
 push_login_enabled = true
-desktop_mode = false
+desktop_mode = true
 
 # 媒体下载
 [media]
