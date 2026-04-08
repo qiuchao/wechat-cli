@@ -203,15 +203,20 @@ func (h *Handler) handleConversationList(req *Request) *Response {
 	rows, err := accDB.Query(
 		`SELECT c.id,
 		        COALESCE(NULLIF(c.display_name,''), NULLIF(ct.remark_name,''), NULLIF(ct.nickname,''), c.id),
-		        c.type,
+		        COALESCE(NULLIF(ct.type,''), c.type),
 		        COALESCE(c.last_message, ''),
 		        COALESCE(c.last_message_at, ''),
 		        c.unread_count,
 		        c.is_pinned,
 		        COALESCE(c.draft, ''),
-		        COALESCE(c.updated_at, '')
+		        COALESCE(c.updated_at, ''),
+		        COALESCE(lm.sender_name, ''),
+		        COALESCE(lm.is_from_self, 0)
 		 FROM conversations c
 		 LEFT JOIN contacts ct ON ct.id = c.id
+		 LEFT JOIN messages lm ON lm.id = (
+		     SELECT id FROM messages WHERE conversation_id = c.id ORDER BY id DESC LIMIT 1
+		 )
 		 ORDER BY c.is_pinned DESC, c.last_message_at DESC`,
 	)
 	if err != nil {
@@ -221,22 +226,24 @@ func (h *Handler) handleConversationList(req *Request) *Response {
 
 	var conversations []map[string]interface{}
 	for rows.Next() {
-		var id, displayName, convType, lastMsg, lastMsgAt, draft, updatedAt string
-		var unreadCount, isPinned int
-		if err := rows.Scan(&id, &displayName, &convType, &lastMsg, &lastMsgAt, &unreadCount, &isPinned, &draft, &updatedAt); err != nil {
+		var id, displayName, convType, lastMsg, lastMsgAt, draft, updatedAt, lastSenderName string
+		var unreadCount, isPinned, lastIsFromSelf int
+		if err := rows.Scan(&id, &displayName, &convType, &lastMsg, &lastMsgAt, &unreadCount, &isPinned, &draft, &updatedAt, &lastSenderName, &lastIsFromSelf); err != nil {
 			logger.Error("Failed to scan conversation", "err", err)
 			continue
 		}
 		conversations = append(conversations, map[string]interface{}{
-			"id":              id,
-			"display_name":    displayName,
-			"type":            convType,
-			"last_message":    lastMsg,
-			"last_message_at": lastMsgAt,
-			"unread_count":    unreadCount,
-			"is_pinned":       isPinned == 1,
-			"draft":           draft,
-			"updated_at":      updatedAt,
+			"id":                 id,
+			"display_name":       displayName,
+			"type":               convType,
+			"last_message":       lastMsg,
+			"last_message_at":    lastMsgAt,
+			"unread_count":       unreadCount,
+			"is_pinned":          isPinned == 1,
+			"draft":              draft,
+			"updated_at":         updatedAt,
+			"last_sender_name":   lastSenderName,
+			"last_is_from_self":  lastIsFromSelf == 1,
 		})
 	}
 

@@ -235,14 +235,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         if let Some(ref aid) = app.account_id.clone() {
+            app.status_message = "加载中...".to_string();
+            let _ = terminal.draw(|f| ui::render(f, &app, &theme));
+
             if let Ok(result) = c
                 .send_request("conversation.list", json!({"account_id": aid}))
                 .await
             {
                 if let Some(convs) = result.get("conversations") {
-                    if let Ok(list) =
-                        serde_json::from_value::<Vec<Conversation>>(convs.clone())
-                    {
+                    if let Ok(list) = serde_json::from_value::<Vec<Conversation>>(convs.clone()) {
                         app.conversations = list;
                         app.sort_conversations();
                     }
@@ -252,17 +253,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
-            // 加载联系人
             if let Ok(result) = c
                 .send_request("contact.list", json!({"account_id": aid}))
                 .await
             {
                 if let Some(contacts) = result.get("contacts") {
-                    if let Ok(list) =
-                        serde_json::from_value::<Vec<Contact>>(contacts.clone())
-                    {
+                    if let Ok(list) = serde_json::from_value::<Vec<Contact>>(contacts.clone()) {
                         app.contacts = list;
                         app.rebuild_contact_filter();
+                        app.fix_conv_types_from_contacts();
+                        app.sort_conversations();
                     }
                 }
             }
@@ -352,35 +352,27 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     if let Some(ref c) = conn {
                         if let Some(ref aid) = app.account_id.clone() {
                             if let Ok(result) = c
-                                .send_request(
-                                    "conversation.list",
-                                    json!({"account_id": aid}),
-                                )
+                                .send_request("conversation.list", json!({"account_id": aid}))
                                 .await
                             {
                                 if let Some(convs) = result.get("conversations") {
-                                    if let Ok(list) = serde_json::from_value::<
-                                        Vec<Conversation>,
-                                    >(
-                                        convs.clone()
-                                    ) {
+                                    if let Ok(list) = serde_json::from_value::<Vec<Conversation>>(convs.clone()) {
                                         app.conversations = list;
                                         app.sort_conversations();
                                         app.status_message = "就绪".to_string();
                                     }
                                 }
                             }
-                            // 同步刷新联系人
                             if let Ok(r) = c
                                 .send_request("contact.list", json!({"account_id": aid}))
                                 .await
                             {
                                 if let Some(contacts) = r.get("contacts") {
-                                    if let Ok(list) =
-                                        serde_json::from_value::<Vec<Contact>>(contacts.clone())
-                                    {
+                                    if let Ok(list) = serde_json::from_value::<Vec<Contact>>(contacts.clone()) {
                                         app.contacts = list;
                                         app.rebuild_contact_filter();
+                                        app.fix_conv_types_from_contacts();
+                                        app.sort_conversations();
                                     }
                                 }
                             }
@@ -423,12 +415,22 @@ async fn try_reconnect(
                 ));
             });
 
-            // 重新加载会话
+            // 重新加载会话和联系人
             if let Some(ref aid) = app.account_id.clone() {
                 if let Ok(result) = c.send_request("conversation.list", json!({"account_id": aid})).await {
                     if let Some(convs) = result.get("conversations") {
                         if let Ok(list) = serde_json::from_value::<Vec<Conversation>>(convs.clone()) {
                             app.conversations = list;
+                            app.sort_conversations();
+                        }
+                    }
+                }
+                if let Ok(r) = c.send_request("contact.list", json!({"account_id": aid})).await {
+                    if let Some(contacts) = r.get("contacts") {
+                        if let Ok(list) = serde_json::from_value::<Vec<Contact>>(contacts.clone()) {
+                            app.contacts = list;
+                            app.rebuild_contact_filter();
+                            app.fix_conv_types_from_contacts();
                             app.sort_conversations();
                         }
                     }
@@ -582,49 +584,55 @@ async fn handle_key_conv_list(
         }
         KeyCode::Esc if app.view_mode == ViewMode::Chat => app.close_chat(),
         KeyCode::Char('j') | KeyCode::Down => {
-            app.move_conversation_down();
+            app.move_conv_filtered_down();
             if app.view_mode == ViewMode::Chat {
                 save_current_draft(app, conn).await;
-                app.open_conversation();
-                app.focus_pane = FocusPane::ConversationList;
-                load_messages(app, conn).await;
-                mark_read(app, conn).await;
+                open_filtered_conversation(app, conn).await;
             }
         }
         KeyCode::Char('k') | KeyCode::Up => {
-            app.move_conversation_up();
+            app.move_conv_filtered_up();
             if app.view_mode == ViewMode::Chat {
                 save_current_draft(app, conn).await;
-                app.open_conversation();
-                app.focus_pane = FocusPane::ConversationList;
-                load_messages(app, conn).await;
-                mark_read(app, conn).await;
+                open_filtered_conversation(app, conn).await;
             }
         }
         KeyCode::PageDown => {
-            app.move_conversation_page_down(10);
+            let indices = app.filtered_conv_indices();
+            if !indices.is_empty() {
+                let cur_pos = indices.iter().position(|&i| i == app.selected_conversation).unwrap_or(0);
+                let new_pos = (cur_pos + 10).min(indices.len() - 1);
+                app.selected_conversation = indices[new_pos];
+            }
             if app.view_mode == ViewMode::Chat {
                 save_current_draft(app, conn).await;
-                app.open_conversation();
-                app.focus_pane = FocusPane::ConversationList;
-                load_messages(app, conn).await;
-                mark_read(app, conn).await;
+                open_filtered_conversation(app, conn).await;
             }
         }
         KeyCode::PageUp => {
-            app.move_conversation_page_up(10);
+            let indices = app.filtered_conv_indices();
+            if !indices.is_empty() {
+                let cur_pos = indices.iter().position(|&i| i == app.selected_conversation).unwrap_or(0);
+                let new_pos = cur_pos.saturating_sub(10);
+                app.selected_conversation = indices[new_pos];
+            }
             if app.view_mode == ViewMode::Chat {
                 save_current_draft(app, conn).await;
-                app.open_conversation();
-                app.focus_pane = FocusPane::ConversationList;
-                load_messages(app, conn).await;
-                mark_read(app, conn).await;
+                open_filtered_conversation(app, conn).await;
             }
         }
         KeyCode::Char('?') => app.show_help = true,
         KeyCode::Char('/') => {
-            // 会话列表的 / 也进入命令模式，与聊天界面一致
             app.start_command();
+        }
+        // 1/2：切换会话列表过滤（私聊 / 公众号）
+        KeyCode::Char('1') if modifiers == KeyModifiers::NONE => {
+            app.conv_non_pinned_scroll.set(0);
+            app.set_conv_filter(0);
+        }
+        KeyCode::Char('2') if modifiers == KeyModifiers::NONE => {
+            app.conv_non_pinned_scroll.set(0);
+            app.set_conv_filter(2);
         }
         // Ctrl+F：打开全局搜索框
         KeyCode::Char('f') if modifiers.contains(KeyModifiers::CONTROL) => {
@@ -640,7 +648,7 @@ async fn handle_key_conv_list(
             load_friend_requests(app, conn).await;
             app.open_friend_requests();
         }
-        // P：置顶/取消置顶
+        // P：置顶/取消置顶（selected_conversation 已是全局下标，直接操作）
         KeyCode::Char('P') => {
             if let Some((id, pinned)) = app.toggle_pin_current() {
                 pin_conversation(app, &id, pinned, conn).await;
@@ -655,12 +663,21 @@ async fn handle_key_conv_list(
         KeyCode::Enter => {
             save_current_draft(app, conn).await;
             app.open_conversation();
+            app.focus_pane = FocusPane::ConversationList;
             load_messages(app, conn).await;
-            app.select_last_message();
             mark_read(app, conn).await;
+            app.select_last_message();
         }
         _ => {}
     }
+}
+
+/// j/k 导航时在 Chat 视图里也即时打开当前会话
+async fn open_filtered_conversation(app: &mut App, conn: Option<&DaemonConnection>) {
+    app.open_conversation();
+    app.focus_pane = FocusPane::ConversationList;
+    load_messages(app, conn).await;
+    mark_read(app, conn).await;
 }
 
 async fn handle_key_contacts(
@@ -794,6 +811,8 @@ async fn open_contact_chat(app: &mut App, conn: Option<&DaemonConnection>) {
             draft: String::new(),
             is_pinned: false,
             is_muted: false,
+            last_sender_name: String::new(),
+            last_is_from_self: false,
         };
         app.conversations.insert(0, new_conv);
         app.selected_conversation = 0;
@@ -1658,6 +1677,8 @@ async fn execute_menu_action(app: &mut App, conn: Option<&DaemonConnection>) {
 
     match action {
         "复制文本" => copy_message_text(app),
+        "复制链接" => copy_article_link(app),
+        "打开链接" => open_article_link(app),
         "引用回复" => app.start_reply(),
         "转发消息" => app.start_forward(),
         "撤回消息" => revoke_message(app, conn).await,
@@ -1671,6 +1692,34 @@ fn copy_message_text(app: &mut App) {
             let text = msg.content.clone();
             app.close_menu();
             crate::clipboard::write_to_clipboard(&text);
+        }
+    }
+}
+
+fn copy_article_link(app: &mut App) {
+    if let Some(idx) = app.selected_message {
+        if let Some(msg) = app.messages.get(idx) {
+            if let Ok(extra) = serde_json::from_str::<serde_json::Value>(&msg.extra_data) {
+                if let Some(url) = extra.get("article_url").and_then(|v| v.as_str()) {
+                    let url = url.to_string();
+                    app.close_menu();
+                    crate::clipboard::write_to_clipboard(&url);
+                }
+            }
+        }
+    }
+}
+
+fn open_article_link(app: &mut App) {
+    if let Some(idx) = app.selected_message {
+        if let Some(msg) = app.messages.get(idx) {
+            if let Ok(extra) = serde_json::from_str::<serde_json::Value>(&msg.extra_data) {
+                if let Some(url) = extra.get("article_url").and_then(|v| v.as_str()) {
+                    let url = url.to_string();
+                    app.close_menu();
+                    let _ = std::process::Command::new("open").arg(&url).spawn();
+                }
+            }
         }
     }
 }
@@ -1731,6 +1780,8 @@ async fn do_search(app: &mut App, conn: Option<&DaemonConnection>) {
                     is_pinned: false,
                     is_muted: false,
                     draft: String::new(),
+                    last_sender_name: String::new(),
+                    last_is_from_self: false,
                 });
             }
         }
@@ -1834,6 +1885,8 @@ async fn do_forward(app: &mut App, conn: Option<&DaemonConnection>) {
         .unwrap_or_else(|| "目标会话".to_string());
 
     app.view_mode = ViewMode::Chat;
+    // 确保焦点回到消息列表，避免 view_mode 和 focus_pane 不一致
+    app.focus_pane = crate::app::FocusPane::MessageList;
 
     let (Some(c), Some(aid)) = (conn, app.account_id.as_deref()) else {
         app.status_message = "未连接".to_string();
@@ -1845,14 +1898,14 @@ async fn do_forward(app: &mut App, conn: Option<&DaemonConnection>) {
         app.forward_messages
             .drain(..)
             .filter(|m| !m.content.is_empty())
-            .map(|m| format!("[转发] {}", m.content))
+            .map(|m| m.content.clone())
             .collect()
     } else if let Some(msg) = app.forward_message.take() {
         if msg.content.is_empty() {
             app.status_message = "无法转发该类型消息".to_string();
             return;
         }
-        vec![format!("[转发] {}", msg.content)]
+        vec![msg.content.clone()]
     } else {
         return;
     };
@@ -1860,6 +1913,13 @@ async fn do_forward(app: &mut App, conn: Option<&DaemonConnection>) {
     if msgs.is_empty() {
         app.status_message = "没有可转发的消息".to_string();
         return;
+    }
+
+    let total = msgs.len();
+    if total > 1 {
+        app.status_message = format!("正在转发 {} 条消息...", total);
+    } else {
+        app.status_message = "正在转发...".to_string();
     }
 
     let mut ok_count = 0usize;
@@ -2020,6 +2080,14 @@ async fn revoke_message(app: &mut App, conn: Option<&DaemonConnection>) {
 
 const PAGE_SIZE: i64 = 50;
 
+/// 过滤掉无效的空占位消息（微信系统回执产生的 text 类型空内容消息）
+fn filter_placeholder_messages(messages: Vec<crate::app::Message>) -> Vec<crate::app::Message> {
+    messages.into_iter().filter(|m| {
+        // text 类型且内容为空：是微信转账/表情包等操作产生的系统回执占位，跳过
+        !(m.msg_type == "text" && m.content.is_empty() && m.original_content.is_empty())
+    }).collect()
+}
+
 async fn load_messages(app: &mut App, conn: Option<&DaemonConnection>) {
     let (Some(c), Some(aid), Some(cid)) = (
         conn,
@@ -2045,6 +2113,7 @@ async fn load_messages(app: &mut App, conn: Option<&DaemonConnection>) {
                     app.has_more_messages = list.len() as i64 >= PAGE_SIZE;
                     // daemon 返回 ORDER BY id DESC，翻转为时间正序（旧→新）
                     list.reverse();
+                    let list = filter_placeholder_messages(list);
                     let total = list.len();
                     app.messages = list;
                     app.message_scroll = MSG_SCROLL_BOTTOM;
@@ -2144,6 +2213,7 @@ async fn load_more_messages(app: &mut App, conn: Option<&DaemonConnection>) {
                     app.has_more_messages = loaded as i64 >= PAGE_SIZE;
                     // older 是倒序（最新在前），先反转再 prepend
                     older.reverse();
+                    let mut older = filter_placeholder_messages(older);
                     let prev_count = app.messages.len();
                     older.extend(app.messages.drain(..));
                     app.messages = older;
@@ -2545,6 +2615,20 @@ async fn send_message(app: &mut App, conn: Option<&DaemonConnection>, content: &
     }).unwrap_or_default();
     let reply_to_content = app.reply_to.as_ref().map(|m| m.content.clone()).unwrap_or_default();
 
+    // 构造发往微信的实际内容：有引用时在正文前拼上「发件人: 引用内容」
+    let wire_content = if reply_to_id != 0 && !reply_to_content.is_empty() {
+        // 引用内容截断，避免太长
+        let quoted: String = reply_to_content.chars().take(60).collect();
+        let quoted = if quoted.len() < reply_to_content.chars().count() {
+            format!("{}…", quoted)
+        } else {
+            quoted
+        };
+        format!("「{}：{}」\n{}", reply_to_sender, quoted, content_owned)
+    } else {
+        content_owned.clone()
+    };
+
     let temp_id = -(app.messages.len() as i64 + 1);
     let temp_msg = Message {
         id: temp_id,
@@ -2574,7 +2658,7 @@ async fn send_message(app: &mut App, conn: Option<&DaemonConnection>, content: &
             json!({
                 "account_id": aid,
                 "conversation_id": cid_owned,
-                "content": content_owned,
+                "content": wire_content,
                 "reply_to_id": if reply_to_id != 0 { reply_to_id } else { 0_i64 },
             }),
         )
@@ -2659,6 +2743,10 @@ fn handle_daemon_event(app: &mut App, method: &str, params: serde_json::Value) {
         "event.new_message" => {
             if let Some(msg_val) = params.get("message") {
                 if let Ok(msg) = serde_json::from_value::<Message>(msg_val.clone()) {
+                    // 过滤空占位消息
+                    if msg.msg_type == "text" && msg.content.is_empty() && msg.original_content.is_empty() {
+                        return;
+                    }
                     // 桌面通知：不是自己发的消息，且当前不在该会话时通知
                     if app.notifications_enabled && !msg.is_from_self {
                         let is_current = app
@@ -2699,6 +2787,16 @@ fn handle_daemon_event(app: &mut App, method: &str, params: serde_json::Value) {
                 match status {
                     "online" => {
                         app.qrcode_text = None;
+                        if let Some(aid) = params.get("account_id").and_then(|v| v.as_str()) {
+                            app.account_id = Some(aid.to_string());
+                        }
+                        app.conversations.clear();
+                        app.messages.clear();
+                        app.contacts.clear();
+                        app.current_conversation_id = None;
+                        app.current_conversation_name.clear();
+                        app.selected_conversation = 0;
+                        app.view_mode = ViewMode::Conversations;
                         app.status_message = "已登录".to_string();
                         app.need_load_conversations = true;
                     }
@@ -3125,6 +3223,8 @@ async fn do_send_to_file_helper(app: &mut App, arg: &str, conn: Option<&DaemonCo
                 draft: String::new(),
                 is_pinned: true,
                 is_muted: false,
+                last_sender_name: String::new(),
+                last_is_from_self: false,
             });
         }
         if let Some(pos) = app.conversations.iter().position(|cv| cv.id == fh_id) {

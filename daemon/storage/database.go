@@ -28,12 +28,12 @@ func NewDBManager(dataDir string) (*DBManager, error) {
 	}
 
 	mainDBPath := filepath.Join(dataDir, "main.db")
-	mainDB, err := sql.Open("sqlite3", mainDBPath+"?_journal_mode=WAL&_busy_timeout=5000&_synchronous=NORMAL")
+	mainDB, err := sql.Open("sqlite3", mainDBPath+"?_journal_mode=WAL&_busy_timeout=10000&_synchronous=NORMAL")
 	if err != nil {
 		return nil, err
 	}
-	mainDB.SetMaxOpenConns(1)
-	mainDB.SetMaxIdleConns(1)
+	mainDB.SetMaxOpenConns(4)
+	mainDB.SetMaxIdleConns(2)
 	mainDB.SetConnMaxLifetime(0)
 	if err := mainDB.Ping(); err != nil {
 		mainDB.Close()
@@ -77,12 +77,13 @@ func (m *DBManager) AccountDB(accountID string) (*sql.DB, error) {
 	}
 
 	dbPath := filepath.Join(m.dataDir, "accounts", accountID+".db")
-	db, err := sql.Open("sqlite3", dbPath+"?_journal_mode=WAL&_busy_timeout=5000&_synchronous=NORMAL")
+	db, err := sql.Open("sqlite3", dbPath+"?_journal_mode=WAL&_busy_timeout=10000&_synchronous=NORMAL")
 	if err != nil {
 		return nil, err
 	}
-	db.SetMaxOpenConns(1)
-	db.SetMaxIdleConns(1)
+	// WAL 模式下允许多连接并发读，写操作通过 SQLite 自身锁保证一致性
+	db.SetMaxOpenConns(4)
+	db.SetMaxIdleConns(2)
 	db.SetConnMaxLifetime(0)
 	if err := db.Ping(); err != nil {
 		db.Close()

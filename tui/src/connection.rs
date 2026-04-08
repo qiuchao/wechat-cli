@@ -11,6 +11,7 @@ struct RpcError {
     message: String,
 }
 
+#[derive(Clone)]
 pub struct DaemonConnection {
     writer_tx: mpsc::Sender<Vec<u8>>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, RpcError>>>>>,

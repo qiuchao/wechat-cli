@@ -85,6 +85,12 @@ pub struct Conversation {
     pub is_pinned: bool,
     #[serde(default)]
     pub is_muted: bool,
+    /// 最后一条消息的发送者名（群聊显示用）
+    #[serde(default)]
+    pub last_sender_name: String,
+    /// 最后一条消息是否来自自己
+    #[serde(default)]
+    pub last_is_from_self: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -363,6 +369,8 @@ pub struct App {
     /// 待切换主题（由 /theme 命令设置）
     pub pending_theme: Option<String>,
 
+    /// 会话列表分类过滤：0=全部(不含公众号) 1=私聊+群 2=公众号
+    pub conv_filter: u8,
     /// 联系人分类过滤：""=全部 "friend"=好友 "group"=群 "official"=公众号
     pub contact_type_filter: String,
     /// 群成员完整列表（群详情视图）
@@ -460,6 +468,7 @@ impl App {
             contact_filter: String::new(),
             contact_filtered: Vec::new(),
             editing_remark: None,
+            conv_filter: 0,
             contact_type_filter: String::new(),
             group_member_list: Vec::new(),
             group_member_scroll: 0,
@@ -765,8 +774,20 @@ impl App {
                 if matches!(msg.msg_type.as_str(), "system" | "tickle") {
                     return vec![];
                 }
+                let has_link = msg.msg_type == "article" && {
+                    serde_json::from_str::<serde_json::Value>(&msg.extra_data)
+                        .ok()
+                        .and_then(|v| v.get("article_url").and_then(|u| u.as_str()).map(|s| !s.is_empty()))
+                        .unwrap_or(false)
+                };
                 if msg.is_from_self && !msg.is_revoked {
+                    if has_link {
+                        return vec!["复制文本", "复制链接", "打开链接", "引用回复", "转发消息", "撤回消息"];
+                    }
                     return vec!["复制文本", "引用回复", "转发消息", "撤回消息"];
+                }
+                if has_link {
+                    return vec!["复制文本", "复制链接", "打开链接", "引用回复", "转发消息"];
                 }
                 return vec!["复制文本", "引用回复", "转发消息"];
             }
@@ -849,6 +870,7 @@ impl App {
         self.forward_message = None;
         self.forward_messages.clear();
         self.view_mode = ViewMode::Chat;
+        self.focus_pane = FocusPane::MessageList;
     }
 
     // ─── 多选模式 ─────────────────────────────────────────────────────────────
@@ -1330,6 +1352,13 @@ impl App {
             .get(self.selected_conversation)
             .map(|c| c.id.clone());
 
+        // 判断是否是当前正在查看的会话（焦点在消息列表或输入框均算）
+        let is_current = matches!(self.focus_pane, FocusPane::MessageList | FocusPane::InputBox)
+            && self.conversations
+                .get(self.selected_conversation)
+                .map(|c| c.id == conv.id)
+                .unwrap_or(false);
+
         if let Some(pos) = self.conversations.iter().position(|c| c.id == conv.id) {
             let existing = &mut self.conversations[pos];
             // 保留本地已有的 display_name，防止 daemon 推送空名字时覆盖
@@ -1348,6 +1377,10 @@ impl App {
             existing.display_name = name;
             existing.is_pinned = is_pinned;
             existing.is_muted  = is_muted;
+            // 当前正在查看该会话时，不累加未读数
+            if is_current {
+                existing.unread_count = 0;
+            }
         } else {
             self.conversations.push(conv);
         }
@@ -1616,6 +1649,87 @@ impl App {
         let conv = self.conversations.get_mut(self.selected_conversation)?;
         conv.is_muted = !conv.is_muted;
         Some((conv.id.clone(), conv.is_muted))
+    }
+
+    /// 判断某会话是否符合当前 conv_filter
+    pub fn conv_matches_filter(&self, conv: &Conversation) -> bool {
+        match self.conv_filter {
+            0 => conv.conv_type != "official", // 默认：隐藏公众号
+            1 => conv.conv_type != "official", // 私聊+群（同上）
+            2 => conv.conv_type == "official", // 仅公众号
+            _ => true,
+        }
+    }
+
+    /// 过滤后的会话索引列表（全局 conversations 的下标）
+    pub fn filtered_conv_indices(&self) -> Vec<usize> {
+        self.conversations
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| self.conv_matches_filter(c))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// 当前 selected_conversation（全局下标）在过滤视图中的位置；
+    /// 若不在过滤结果中则返回过滤结果的最后一个有效位置（确保有高亮）
+    pub fn selected_conv_filtered_pos(&self) -> Option<usize> {
+        let indices = self.filtered_conv_indices();
+        if indices.is_empty() {
+            return None;
+        }
+        indices.iter().position(|&i| i == self.selected_conversation)
+            .or(Some(0))
+    }
+
+    /// 在过滤视图中向下移动（selected_conversation 保持为全局下标）
+    pub fn move_conv_filtered_down(&mut self) {
+        let indices = self.filtered_conv_indices();
+        if indices.is_empty() { return; }
+        let cur_pos = indices.iter().position(|&i| i == self.selected_conversation)
+            .unwrap_or(0);
+        if cur_pos + 1 < indices.len() {
+            self.selected_conversation = indices[cur_pos + 1];
+        }
+    }
+
+    /// 在过滤视图中向上移动（selected_conversation 保持为全局下标）
+    pub fn move_conv_filtered_up(&mut self) {
+        let indices = self.filtered_conv_indices();
+        if indices.is_empty() { return; }
+        let cur_pos = indices.iter().position(|&i| i == self.selected_conversation)
+            .unwrap_or(0);
+        if cur_pos > 0 {
+            self.selected_conversation = indices[cur_pos - 1];
+        }
+    }
+
+    /// 切换会话过滤器，并把 selected_conversation 重置到过滤结果的第一项
+    pub fn set_conv_filter(&mut self, filter: u8) {
+        self.conv_filter = filter;
+        let indices = {
+            // 临时用新 filter 算一次
+            let old = self.conv_filter;
+            self.conv_filter = filter;
+            let r = self.filtered_conv_indices();
+            self.conv_filter = old;
+            r
+        };
+        self.conv_filter = filter;
+        self.selected_conversation = indices.first().copied().unwrap_or(0);
+    }
+
+    /// 用 contacts 里正确的 type 修正 conversations 的 type（弥补 daemon 存储 bug）
+    pub fn fix_conv_types_from_contacts(&mut self) {
+        for conv in &mut self.conversations {
+            if conv.conv_type == "private" || conv.conv_type.is_empty() {
+                if let Some(contact) = self.contacts.iter().find(|c| c.id == conv.id) {
+                    if !contact.contact_type.is_empty() && contact.contact_type != "private" {
+                        conv.conv_type = contact.contact_type.clone();
+                    }
+                }
+            }
+        }
     }
 
     pub fn sort_conversations(&mut self) {

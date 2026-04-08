@@ -724,50 +724,67 @@ fn build_message_lines<'a>(
                 Span::styled(revoke_str.to_string(), Style::default().fg(theme.dim).bg(content_bg).add_modifier(Modifier::ITALIC)),
             ], revoke_w);
             if !msg.original_content.is_empty() {
+                let orig = clean_message_content(&msg.original_content, &msg.msg_type);
                 let label = "  [防撤回] ";
                 let label_w = UnicodeWidthStr::width(label);
-                let content_w = UnicodeWidthStr::width(msg.original_content.as_str());
+                let orig_w = UnicodeWidthStr::width(orig.as_str());
                 push_full(&mut lines, vec![
                     Span::styled(label.to_string(), Style::default().fg(Color::Rgb(250, 179, 135)).bg(content_bg).add_modifier(Modifier::BOLD)),
-                    Span::styled(msg.original_content.clone(), Style::default().fg(theme.dim).bg(content_bg).add_modifier(Modifier::ITALIC)),
-                ], label_w + content_w);
+                    Span::styled(orig, Style::default().fg(theme.dim).bg(content_bg).add_modifier(Modifier::ITALIC)),
+                ], label_w + orig_w);
             }
-        } else if msg.content.is_empty() {
-            let type_hint = match msg.msg_type.as_str() {
-                "image" => "  [图片]",
-                "video" => "  [视频]",
-                "voice" => "  [语音]",
-                "file" => "  [文件]",
-                "sticker" | "emoticon" => "  [表情]",
-                "location" => "  [位置]",
-                "card" => "  [名片]",
-                "redpacket" => "  [🧧红包]",
-                "transfer" => "  [💰转账]",
-                "tickle" => "  [拍一拍]",
-                "article" => "  [📄文章]",
-                "voip" => "  [📞通话]",
-                "group_rename" => "  [群改名]",
-                "friend_add" => "  [👤好友请求]",
-                "recalled" => "  [撤回了一条消息]",
-                _ => "  [消息]",
-            };
-            let hint_w = UnicodeWidthStr::width(type_hint);
-            push_full(&mut lines, vec![
-                Span::styled(type_hint.to_string(), Style::default().fg(theme.dim).bg(content_bg)),
-            ], hint_w);
         } else {
-            let content_style = Style::default().fg(theme.fg).bg(content_bg);
-            let highlight_style = Style::default()
-                .fg(Color::Rgb(30, 30, 46))
-                .bg(Color::Rgb(249, 226, 175))
-                .add_modifier(Modifier::BOLD);
-            for text_line in msg.content.lines() {
-                let indent = Span::styled("  ", content_style);
-                let mut spans = vec![indent];
-                let hl_spans = highlight_spans(text_line, highlight_query, content_style, highlight_style);
-                let used = 2 + hl_spans.iter().map(|s| UnicodeWidthStr::width(s.content.as_ref())).sum::<usize>();
-                spans.extend(hl_spans);
-                push_full(&mut lines, spans, used);
+            // 对于媒体类消息，content 中可能含原始 XML，需要显示为友好标签
+            let media_hint = media_type_hint(&msg.msg_type);
+            if let Some(hint) = media_hint {
+                // 媒体类：如果 content 包含文件名/标题等有用信息，附在括号后
+                let display = build_media_display(hint, &msg.content, &msg.msg_type);
+                let hint_w = UnicodeWidthStr::width(display.as_str());
+                push_full(&mut lines, vec![
+                    Span::styled(display, Style::default().fg(theme.dim).bg(content_bg)),
+                ], hint_w);
+            } else if msg.content.is_empty() {
+                let type_hint = "  [消息]";
+                let hint_w = UnicodeWidthStr::width(type_hint);
+                push_full(&mut lines, vec![
+                    Span::styled(type_hint.to_string(), Style::default().fg(theme.dim).bg(content_bg)),
+                ], hint_w);
+            } else {
+                let content_style = Style::default().fg(theme.fg).bg(content_bg);
+                let highlight_style = Style::default()
+                    .fg(Color::Rgb(30, 30, 46))
+                    .bg(Color::Rgb(249, 226, 175))
+                    .add_modifier(Modifier::BOLD);
+                for text_line in msg.content.lines() {
+                    let indent = Span::styled("  ", content_style);
+                    let mut spans = vec![indent];
+                    let hl_spans = highlight_spans(text_line, highlight_query, content_style, highlight_style);
+                    let used = 2 + hl_spans.iter().map(|s| UnicodeWidthStr::width(s.content.as_ref())).sum::<usize>();
+                    spans.extend(hl_spans);
+                    push_full(&mut lines, spans, used);
+                }
+                // article 类型：在标题后追加显示摘要
+                if msg.msg_type == "article" && !msg.extra_data.is_empty() {
+                    if let Ok(extra) = serde_json::from_str::<serde_json::Value>(&msg.extra_data) {
+                        let desc = extra.get("article_desc").and_then(|v| v.as_str()).unwrap_or("");
+                        if !desc.is_empty() {
+                            let desc_style = Style::default().fg(theme.dim).bg(content_bg);
+                            let sep = "  ─────────────────";
+                            let sep_w = UnicodeWidthStr::width(sep);
+                            push_full(&mut lines, vec![
+                                Span::styled(sep.to_string(), Style::default().fg(theme.border).bg(content_bg)),
+                            ], sep_w);
+                            for desc_line in desc.lines() {
+                                let indent = Span::styled("  ", desc_style);
+                                let hl_spans = highlight_spans(desc_line, highlight_query, desc_style, highlight_style);
+                                let used = 2 + hl_spans.iter().map(|s| UnicodeWidthStr::width(s.content.as_ref())).sum::<usize>();
+                                let mut spans = vec![indent];
+                                spans.extend(hl_spans);
+                                push_full(&mut lines, spans, used);
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -776,6 +793,75 @@ fn build_message_lines<'a>(
     }
 
     (lines, start_lines)
+}
+
+/// 判断消息类型是否为媒体/特殊类型，返回对应友好标签前缀（含缩进）
+/// 返回 None 表示是普通文本消息，应直接渲染 content
+fn media_type_hint(msg_type: &str) -> Option<&'static str> {
+    match msg_type {
+        "image" => Some("  [图片]"),
+        "video" => Some("  [视频]"),
+        "voice" => Some("  [语音]"),
+        "sticker" | "emoticon" => Some("  [表情]"),
+        "location" => Some("  [位置]"),
+        "card" => Some("  [名片]"),
+        "redpacket" => Some("  [🧧红包]"),
+        "transfer" => Some("  [💰转账]"),
+        "tickle" => Some("  [拍一拍]"),
+        "voip" => Some("  [📞通话]"),
+        "group_rename" => Some("  [群改名]"),
+        "friend_add" => Some("  [👤好友请求]"),
+        "recalled" => Some("  [撤回了一条消息]"),
+        "file" => Some("  [文件]"),
+        _ => None,
+    }
+}
+
+/// 构建媒体消息的显示文本
+/// 对于 file/article 类型，content 已经是格式化好的中文（如 "[文件] xxx.zip"），
+/// 对于其他媒体类型，content 通常是原始 XML，直接使用 hint。
+fn build_media_display(hint: &str, content: &str, msg_type: &str) -> String {
+    match msg_type {
+        "location" if !content.is_empty() && !looks_like_xml(content) => {
+            // 位置消息 content 可能有可读地址
+            let first = content.lines().next().unwrap_or("").trim();
+            if first.is_empty() {
+                hint.to_string()
+            } else {
+                format!("  [位置] {}", first)
+            }
+        }
+        "card" if !content.is_empty() && !looks_like_xml(content) => {
+            // 名片消息 content 可能是格式化好的
+            content_or_hint(hint, content)
+        }
+        _ => hint.to_string(),
+    }
+}
+
+/// 判断字符串是否像 XML（以 < 开头或含有 XML 声明）
+fn looks_like_xml(s: &str) -> bool {
+    let trimmed = s.trim_start();
+    trimmed.starts_with('<') || trimmed.starts_with("<?xml")
+}
+
+fn content_or_hint(hint: &str, content: &str) -> String {
+    if content.is_empty() || looks_like_xml(content) {
+        hint.to_string()
+    } else {
+        content.to_string()
+    }
+}
+
+/// 对防撤回内容进行清洗：如果是 XML 则返回类型提示，否则返回原内容
+fn clean_message_content(content: &str, msg_type: &str) -> String {
+    if looks_like_xml(content) {
+        media_type_hint(msg_type)
+            .map(|h| h.trim().to_string())
+            .unwrap_or_else(|| "[消息]".to_string())
+    } else {
+        content.to_string()
+    }
 }
 
 /// 插入时间/日期分割线，居中显示

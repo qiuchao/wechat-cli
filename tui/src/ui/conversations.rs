@@ -12,41 +12,117 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         && app.focus_pane == FocusPane::ConversationList;
     let border_color = if focused { theme.title } else { theme.border };
 
+    // ── Tab 标签行（在 block 外上方 1 行） ───────────────────────────────
+    // 把区域分为：上方 1 行 tab bar + 剩余 block 区域
+    let (tab_area, block_area) = if area.height > 3 {
+        let chunks = ratatui::layout::Layout::default()
+            .direction(ratatui::layout::Direction::Vertical)
+            .constraints([
+                ratatui::layout::Constraint::Length(1),
+                ratatui::layout::Constraint::Min(0),
+            ])
+            .split(area);
+        (Some(chunks[0]), chunks[1])
+    } else {
+        (None, area)
+    };
+
+    // 计算公众号未读总数
+    let official_unread: i64 = app.conversations.iter()
+        .filter(|c| c.conv_type == "official")
+        .map(|c| c.unread_count)
+        .sum();
+
+    if let Some(tab_area) = tab_area {
+        let tabs = [
+            ("私聊", 0u8),
+            ("公众号", 2u8),
+        ];
+        let mut spans: Vec<Span> = Vec::new();
+        for (i, (label, filter)) in tabs.iter().enumerate() {
+            if i > 0 {
+                spans.push(Span::styled(" │ ", Style::default().fg(theme.border)));
+            }
+            let active = app.conv_filter == *filter || (app.conv_filter == 1 && *filter == 0);
+            let text = if *filter == 2 && official_unread > 0 {
+                format!("{} [{}]", label, official_unread)
+            } else {
+                label.to_string()
+            };
+            if active {
+                spans.push(Span::styled(
+                    format!(" {} ", text),
+                    Style::default()
+                        .fg(theme.title)
+                        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+                ));
+            } else {
+                spans.push(Span::styled(
+                    format!(" {} ", text),
+                    Style::default().fg(theme.dim),
+                ));
+            }
+        }
+        spans.push(Span::styled(
+            "  1/2 切换",
+            Style::default().fg(theme.border),
+        ));
+        frame.render_widget(
+            Paragraph::new(Line::from(spans))
+                .style(Style::default().bg(theme.bg)),
+            tab_area,
+        );
+    }
+
     let block = Block::default()
         .title(" 会话 ")
         .borders(Borders::ALL)
         .border_style(Style::default().fg(border_color))
         .style(Style::default().bg(theme.bg).fg(theme.fg));
 
-    if app.conversations.is_empty() {
-        let empty = Paragraph::new("暂无会话")
+    // 过滤后的会话列表（按全局索引）
+    let filtered_indices: Vec<usize> = app.conversations
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| app.conv_matches_filter(c))
+        .map(|(i, _)| i)
+        .collect();
+
+    if filtered_indices.is_empty() {
+        let msg = if app.conv_filter == 2 { "暂无公众号消息" } else { "暂无会话" };
+        let empty = Paragraph::new(msg)
             .block(block)
             .style(Style::default().fg(theme.dim))
             .alignment(Alignment::Center);
-        frame.render_widget(empty, area);
+        frame.render_widget(empty, block_area);
         return;
     }
 
     // inner_width = 边框内可用宽度（indicator 2字符已包含在内）
-    let inner_width = area.width.saturating_sub(2) as usize;
-    let inner_height = area.height.saturating_sub(2) as usize;
-    let selected = app.selected_conversation;
-    let convs = &app.conversations;
+    let inner_width = block_area.width.saturating_sub(2) as usize;
+    let inner_height = block_area.height.saturating_sub(2) as usize;
+    // selected 是在过滤视图中的位置下标
+    let selected = app.selected_conv_filtered_pos().unwrap_or(0);
 
-    let pinned_count = convs.iter().filter(|c| c.is_pinned).count();
+    // 获取过滤后的会话列表
+    let filtered_convs: Vec<&Conversation> = filtered_indices.iter()
+        .map(|&i| &app.conversations[i])
+        .collect();
+
+    let pinned_count = filtered_convs.iter().filter(|c| c.is_pinned).count();
     // 每个 item 占 3 行（标题行 + 预览行 + 分隔线）
     let pinned_lines_count = pinned_count * 3;
     let available_for_np = inner_height.saturating_sub(pinned_lines_count);
 
     // ── 构建每个 item 的 3 行 ────────────────────────────────────────────
-    let total_convs = convs.len();
-    let all_item_lines: Vec<[Line; 3]> = convs
+    let total_convs = filtered_convs.len();
+    let all_item_lines: Vec<[Line; 3]> = filtered_convs
         .iter()
         .enumerate()
         .map(|(i, conv)| {
             let is_selected = i == selected;
             let has_next = i + 1 < total_convs;
-            let next_is_pinned = convs.get(i + 1).map(|c| c.is_pinned).unwrap_or(false);
+            let next_is_pinned = filtered_convs.get(i + 1).map(|c| c.is_pinned).unwrap_or(false);
             make_item_lines(conv, inner_width, theme, is_selected, next_is_pinned, has_next)
         })
         .collect();
@@ -66,7 +142,6 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     // 计算非置顶区域的滚动偏移，确保选中项可见
     let old_scroll = app.conv_non_pinned_scroll.get();
     let new_scroll = if selected < pinned_count {
-        // 选中的是置顶项，非置顶区保持当前滚动
         old_scroll
     } else {
         let np_idx = selected - pinned_count;
@@ -80,7 +155,6 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
             old_scroll
         }
     };
-    // 防止滚出范围
     let max_np_scroll = non_pinned_lines.len().saturating_sub(available_for_np);
     let clamped_scroll = new_scroll.min(max_np_scroll);
     app.conv_non_pinned_scroll.set(clamped_scroll);
@@ -96,7 +170,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     visible.extend(np_visible);
 
     let para = Paragraph::new(Text::from(visible)).block(block);
-    frame.render_widget(para, area);
+    frame.render_widget(para, block_area);
 }
 
 /// 返回一个 item 的 [标题行, 预览行, 分隔线]
@@ -113,7 +187,6 @@ fn make_item_lines<'a>(
     let content_w = w.saturating_sub(2); // indicator 之后的可用宽度
 
     let type_icon = match conv.conv_type.as_str() {
-        "group" => "👥",
         "official" => "📢",
         _ => "",
     };
@@ -184,19 +257,47 @@ fn make_item_lines<'a>(
     let line1 = Line::from(spans);
 
     // ── 预览行 ────────────────────────────────────────────────────────────
-    let preview = truncate_str(&conv.last_message.replace('\n', " "), content_w);
-    let preview_used = UnicodeWidthStr::width(preview.as_str());
-    let preview_fill = content_w.saturating_sub(preview_used);
+    let last_msg_clean = clean_last_message(&conv.last_message);
     let preview_style = if conv.is_muted {
         Style::default().fg(theme.dim).bg(row_bg).add_modifier(Modifier::DIM)
     } else {
         Style::default().fg(theme.dim).bg(row_bg)
     };
-    let line2 = Line::from(vec![
-        Span::styled("  ", row_style),
-        Span::styled(preview, preview_style),
-        Span::styled(" ".repeat(preview_fill), row_style),
-    ]);
+
+    // 群聊显示发言者前缀："张三: 内容"
+    let line2 = if conv.conv_type == "group" && !conv.last_sender_name.is_empty() {
+        let sender_label = if conv.last_is_from_self {
+            "我".to_string()
+        } else {
+            // 只取第一个词（避免昵称过长），最多显示 8 个字符宽
+            let name = &conv.last_sender_name;
+            let truncated: String = name.chars().take(8).collect();
+            if truncated.len() < name.len() { format!("{}..", truncated) } else { truncated }
+        };
+        let sender_str = format!("{}:", sender_label);
+        let sender_w = UnicodeWidthStr::width(sender_str.as_str());
+        // 消息内容区宽度要减去发言者前缀
+        let msg_w = content_w.saturating_sub(sender_w + 1); // +1 for space
+        let preview = truncate_str(&last_msg_clean.replace('\n', " "), msg_w);
+        let preview_used = sender_w + 1 + UnicodeWidthStr::width(preview.as_str());
+        let preview_fill = content_w.saturating_sub(preview_used);
+        Line::from(vec![
+            Span::styled("  ", row_style),
+            Span::styled(sender_str, Style::default().fg(theme.timestamp).bg(row_bg)),
+            Span::styled(" ", row_style),
+            Span::styled(preview, preview_style),
+            Span::styled(" ".repeat(preview_fill), row_style),
+        ])
+    } else {
+        let preview = truncate_str(&last_msg_clean.replace('\n', " "), content_w);
+        let preview_used = UnicodeWidthStr::width(preview.as_str());
+        let preview_fill = content_w.saturating_sub(preview_used);
+        Line::from(vec![
+            Span::styled("  ", row_style),
+            Span::styled(preview, preview_style),
+            Span::styled(" ".repeat(preview_fill), row_style),
+        ])
+    };
 
     // ── 分隔线（最后一项不显示） ─────────────────────────────────────────
     let sep = if has_next {
@@ -216,6 +317,16 @@ fn make_item_lines<'a>(
     };
 
     [line1, line2, sep]
+}
+
+/// 清洗会话最后一条消息的预览文本，去掉原始 XML 内容
+fn clean_last_message(s: &str) -> String {
+    let trimmed = s.trim_start();
+    if trimmed.starts_with('<') || trimmed.starts_with("<?xml") {
+        "[媒体消息]".to_string()
+    } else {
+        s.to_string()
+    }
 }
 
 fn truncate_str(s: &str, max_width: usize) -> String {

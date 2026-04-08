@@ -528,6 +528,19 @@ func (m *Manager) setupRealBotCallbacks(realBot *wechat.RealBot, accountID, name
 		logger.Info("[Callbacks] saving hot reload data after login", "accountID", accountID)
 		realBot.DumpHotReloadStorage()
 
+		var prevWxID string
+		_ = m.db.MainDB().QueryRow(`SELECT COALESCE(wxid, '') FROM accounts WHERE id = ?`, accountID).Scan(&prevWxID)
+		if prevWxID != "" && prevWxID != user.WxID {
+			logger.Info("[Callbacks] wxid changed, clearing old account data",
+				"accountID", accountID, "oldWxID", prevWxID, "newWxID", user.WxID)
+			for _, tbl := range []string{"messages", "conversations", "contacts", "media", "friend_requests"} {
+				if _, err := accDB.Exec("DELETE FROM " + tbl); err != nil {
+					logger.Error("[Callbacks] failed to clear table", "table", tbl, "err", err)
+				}
+			}
+			_, _ = accDB.Exec("DELETE FROM messages_fts")
+		}
+
 		_, _ = m.db.MainDB().Exec(
 			`UPDATE accounts SET status = 'online', nickname = ?, wxid = ?, last_login_at = ? WHERE id = ?`,
 			user.Nickname, user.WxID, time.Now().Format(time.RFC3339), accountID,
@@ -645,6 +658,10 @@ func (m *Manager) syncContactsAndGroups(realBot *wechat.RealBot, accountID strin
 				`INSERT OR IGNORE INTO conversations (id, display_name, type, unread_count, updated_at) VALUES (?, ?, 'private', 0, ?)`,
 				f.UserName, remarkName, now,
 			)
+			// 同步手机端置顶状态（ContactFlag == 2051 表示置顶）
+			if f.IsPin() {
+				_, _ = accDB.Exec(`UPDATE conversations SET is_pinned = 1 WHERE id = ?`, f.UserName)
+			}
 		}
 		logger.Info("Friends synced", "account", accountID, "count", len(friends))
 	}
@@ -662,6 +679,10 @@ func (m *Manager) syncContactsAndGroups(realBot *wechat.RealBot, accountID strin
 				`UPDATE conversations SET display_name = ?, updated_at = ? WHERE id = ?`,
 				g.NickName, now, g.UserName,
 			)
+			// 同步手机端置顶状态
+			if g.IsPin() {
+				_, _ = accDB.Exec(`UPDATE conversations SET is_pinned = 1 WHERE id = ?`, g.UserName)
+			}
 		}
 		logger.Info("Groups synced", "account", accountID, "count", len(groups))
 	}
@@ -723,6 +744,12 @@ func (m *Manager) handleRealMessage(accountID string, accDB *sql.DB, msg *wechat
 	displayName := msg.SenderNickname
 	if msg.IsGroup {
 		displayName = msg.GroupName
+	}
+	// 优先从 contacts 表读取正确的类型（公众号在 contacts.type='official'）
+	var contactType string
+	_ = accDB.QueryRow(`SELECT COALESCE(type,'') FROM contacts WHERE id = ?`, conversationID).Scan(&contactType)
+	if contactType != "" {
+		convType = contactType
 	}
 	_, _ = accDB.Exec(
 		`INSERT OR IGNORE INTO conversations (id, display_name, type, unread_count, updated_at) VALUES (?, ?, ?, 0, ?)`,
@@ -875,11 +902,13 @@ func (m *Manager) handleRealMessage(accountID string, accDB *sql.DB, msg *wechat
 		server.BroadcastEvent("event.conversation_updated", map[string]interface{}{
 			"account_id": accountID,
 			"conversation": map[string]interface{}{
-				"id":              conversationID,
-				"display_name":    displayName,
-				"last_message":    displayContent,
-				"last_message_at": now,
-				"unread_count":    unreadCount,
+				"id":               conversationID,
+				"display_name":     displayName,
+				"last_message":     displayContent,
+				"last_message_at":  now,
+				"unread_count":     unreadCount,
+				"last_sender_name": msg.SenderNickname,
+				"last_is_from_self": msg.IsSelf,
 			},
 		})
 	}
