@@ -660,6 +660,10 @@ async fn handle_key_conv_list(
                 mute_conversation(app, &id, muted, conn).await;
             }
         }
+        // d：从列表中隐藏当前会话（不删消息，重启后恢复）
+        KeyCode::Char('d') if modifiers == KeyModifiers::NONE => {
+            app.hide_current_conv();
+        }
         KeyCode::Enter => {
             save_current_draft(app, conn).await;
             app.open_conversation();

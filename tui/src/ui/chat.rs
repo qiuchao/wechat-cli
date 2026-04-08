@@ -589,13 +589,14 @@ fn build_message_lines<'a>(
 
         // 系统消息/拍一拍/群改名/语音通话：居中单行展示
         if matches!(msg.msg_type.as_str(), "system" | "tickle" | "group_rename" | "voip") {
-            let text = format!("─ {} ─", msg.content);
+            let content_w = UnicodeWidthStr::width(msg.content.as_str());
+            let pad = w.saturating_sub(content_w + 2); // 2 = 两侧各一个空格
+
+            let left = pad / 2;
+            let right = pad - left;
+            let text = format!("{} {} {}", "─".repeat(left.max(1)), msg.content, "─".repeat(right.max(1)));
             let style = Style::default().fg(theme.dim).add_modifier(Modifier::ITALIC);
-            let sel_style = if is_selected {
-                style.bg(theme.selected_bg)
-            } else {
-                style
-            };
+            let sel_style = if is_selected { style.bg(theme.selected_bg) } else { style };
             lines.push(Line::from(Span::styled(text, sel_style)));
             lines.push(Line::from(""));
             continue;
@@ -752,13 +753,18 @@ fn build_message_lines<'a>(
                     .fg(Color::Rgb(30, 30, 46))
                     .bg(Color::Rgb(249, 226, 175))
                     .add_modifier(Modifier::BOLD);
+                // 2 列缩进，剩余宽度用于正文
+                let text_w = w.saturating_sub(2).max(1);
                 for text_line in msg.content.lines() {
-                    let indent = Span::styled("  ", content_style);
-                    let mut spans = vec![indent];
-                    let hl_spans = highlight_spans(text_line, highlight_query, content_style, highlight_style);
-                    let used = 2 + hl_spans.iter().map(|s| UnicodeWidthStr::width(s.content.as_ref())).sum::<usize>();
-                    spans.extend(hl_spans);
-                    push_full(&mut lines, spans, used);
+                    // 按显示宽度折行
+                    for wrapped in wrap_line(text_line, text_w) {
+                        let indent = Span::styled("  ", content_style);
+                        let mut spans = vec![indent];
+                        let hl_spans = highlight_spans(&wrapped, highlight_query, content_style, highlight_style);
+                        let used = 2 + hl_spans.iter().map(|s| UnicodeWidthStr::width(s.content.as_ref())).sum::<usize>();
+                        spans.extend(hl_spans);
+                        push_full(&mut lines, spans, used);
+                    }
                 }
                 // article 类型：在标题后追加显示摘要
                 if msg.msg_type == "article" && !msg.extra_data.is_empty() {
@@ -772,12 +778,14 @@ fn build_message_lines<'a>(
                                 Span::styled(sep.to_string(), Style::default().fg(theme.border).bg(content_bg)),
                             ], sep_w);
                             for desc_line in desc.lines() {
-                                let indent = Span::styled("  ", desc_style);
-                                let hl_spans = highlight_spans(desc_line, highlight_query, desc_style, highlight_style);
-                                let used = 2 + hl_spans.iter().map(|s| UnicodeWidthStr::width(s.content.as_ref())).sum::<usize>();
-                                let mut spans = vec![indent];
-                                spans.extend(hl_spans);
-                                push_full(&mut lines, spans, used);
+                                for wrapped in wrap_line(desc_line, text_w) {
+                                    let indent = Span::styled("  ", desc_style);
+                                    let hl_spans = highlight_spans(&wrapped, highlight_query, desc_style, highlight_style);
+                                    let used = 2 + hl_spans.iter().map(|s| UnicodeWidthStr::width(s.content.as_ref())).sum::<usize>();
+                                    let mut spans = vec![indent];
+                                    spans.extend(hl_spans);
+                                    push_full(&mut lines, spans, used);
+                                }
                             }
                         }
                     }
@@ -880,4 +888,34 @@ fn push_time_separator<'a>(lines: &mut Vec<Line<'a>>, label: &str, w: usize, sub
     let full = format!("{}{}{}", left_line, inner, right_line);
 
     lines.push(Line::from(Span::styled(full, style)));
+}
+
+/// 按显示宽度折行，正确处理中文等双宽字符。
+/// 返回折行后的各段字符串（不含换行符）。
+/// 若原行为空，返回含一个空字符串的 Vec（保留空行）。
+fn wrap_line(line: &str, max_w: usize) -> Vec<String> {
+    if max_w == 0 {
+        return vec![line.to_string()];
+    }
+    let mut result = Vec::new();
+    let mut cur = String::new();
+    let mut cur_w = 0usize;
+
+    for ch in line.chars() {
+        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1);
+        if cur_w + cw > max_w && !cur.is_empty() {
+            result.push(cur.clone());
+            cur.clear();
+            cur_w = 0;
+        }
+        cur.push(ch);
+        cur_w += cw;
+    }
+    if cur.is_empty() && result.is_empty() {
+        // 原行本身为空
+        result.push(String::new());
+    } else if !cur.is_empty() {
+        result.push(cur);
+    }
+    result
 }

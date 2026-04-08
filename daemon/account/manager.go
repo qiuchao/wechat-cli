@@ -800,9 +800,15 @@ func (m *Manager) handleRealMessage(accountID string, accDB *sql.DB, msg *wechat
 	}
 
 	// 自己发的消息：handleSendText 已经插入过一条（有正确 content），
-	// 微信服务器回显时不重复插入，找到最近 30 秒内 content 匹配的那条做关联即可。
+	// 微信服务器回显时不重复插入：
+	//   - content 不为空时，匹配已有记录复用 msgID
+	//   - content 为空时（媒体消息回显等），直接跳过不插入
 	var msgID int64
-	if msg.IsSelf && content != "" {
+	if msg.IsSelf {
+		if content == "" {
+			// 空内容回显，跳过插入，只更新会话 last_message
+			goto afterInsert
+		}
 		var existingID int64
 		_ = accDB.QueryRow(
 			`SELECT id FROM messages WHERE conversation_id = ? AND is_from_self = 1 AND content = ? AND created_at >= datetime(?, '-30 seconds') ORDER BY id DESC LIMIT 1`,
@@ -810,7 +816,6 @@ func (m *Manager) handleRealMessage(accountID string, accDB *sql.DB, msg *wechat
 		).Scan(&existingID)
 		if existingID > 0 {
 			msgID = existingID
-			// 存储 SentMessage 供撤回（使用已有的 dbMsgID）
 			goto afterInsert
 		}
 	}

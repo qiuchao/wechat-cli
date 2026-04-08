@@ -217,6 +217,9 @@ func (h *Handler) handleConversationList(req *Request) *Response {
 		 LEFT JOIN messages lm ON lm.id = (
 		     SELECT id FROM messages WHERE conversation_id = c.id ORDER BY id DESC LIMIT 1
 		 )
+		 WHERE (c.last_message IS NOT NULL AND c.last_message != '')
+		    OR c.unread_count > 0
+		    OR c.draft != '' AND c.draft IS NOT NULL
 		 ORDER BY c.is_pinned DESC, c.last_message_at DESC`,
 	)
 	if err != nil {
@@ -278,16 +281,25 @@ func (h *Handler) handleConversationMessages(req *Request) *Response {
 		return NewErrorResponse(req.ID, -32000, "Database error: "+err.Error())
 	}
 
+	// JOIN contacts 以优先使用备注名（remark_name）显示发送者
+	const msgSelectCols = `m.id, m.conversation_id, m.sender_id,
+		COALESCE(NULLIF(ct.remark_name,''), m.sender_name),
+		m.msg_type, COALESCE(m.content, ''), COALESCE(m.media_url, ''), COALESCE(m.media_local_path, ''),
+		COALESCE(m.reply_to_id, 0), m.is_from_self, m.is_revoked,
+		COALESCE(m.original_content, ''), COALESCE(m.extra_data, ''), m.send_status, m.created_at`
+
 	var query string
 	var args []interface{}
 
 	if params.BeforeID > 0 {
-		query = `SELECT id, conversation_id, sender_id, sender_name, msg_type, COALESCE(content, ''), COALESCE(media_url, ''), COALESCE(media_local_path, ''), COALESCE(reply_to_id, 0), is_from_self, is_revoked, COALESCE(original_content, ''), COALESCE(extra_data, ''), send_status, created_at
-				 FROM messages WHERE conversation_id = ? AND id < ? ORDER BY id DESC LIMIT ?`
+		query = `SELECT ` + msgSelectCols + `
+				 FROM messages m LEFT JOIN contacts ct ON ct.id = m.sender_id
+				 WHERE m.conversation_id = ? AND m.id < ? ORDER BY m.id DESC LIMIT ?`
 		args = []interface{}{params.ConversationID, params.BeforeID, params.Limit}
 	} else {
-		query = `SELECT id, conversation_id, sender_id, sender_name, msg_type, COALESCE(content, ''), COALESCE(media_url, ''), COALESCE(media_local_path, ''), COALESCE(reply_to_id, 0), is_from_self, is_revoked, COALESCE(original_content, ''), COALESCE(extra_data, ''), send_status, created_at
-				 FROM messages WHERE conversation_id = ? ORDER BY id DESC LIMIT ?`
+		query = `SELECT ` + msgSelectCols + `
+				 FROM messages m LEFT JOIN contacts ct ON ct.id = m.sender_id
+				 WHERE m.conversation_id = ? ORDER BY m.id DESC LIMIT ?`
 		args = []interface{}{params.ConversationID, params.Limit}
 	}
 
@@ -326,11 +338,15 @@ func (h *Handler) handleConversationMessages(req *Request) *Response {
 			"send_status":      sendStatus,
 			"created_at":       createdAtStr,
 		}
-		// 查询被引用消息的内容快照
+		// 查询被引用消息的内容快照，发送者优先用备注名
 		if replyToID > 0 {
 			var replyContent, replySender string
 			_ = accDB.QueryRow(
-				`SELECT COALESCE(content,''), COALESCE(sender_name,'') FROM messages WHERE id = ?`,
+				`SELECT COALESCE(msg.content,''),
+				        COALESCE(NULLIF(ct.remark_name,''), NULLIF(msg.sender_name,''), msg.sender_id)
+				 FROM messages msg
+				 LEFT JOIN contacts ct ON ct.id = msg.sender_id
+				 WHERE msg.id = ?`,
 				replyToID,
 			).Scan(&replyContent, &replySender)
 			m["reply_to_content"] = replyContent
@@ -556,7 +572,8 @@ func (h *Handler) handleMessageSearch(req *Request) *Response {
 		return NewErrorResponse(req.ID, -32000, "Database error: "+err.Error())
 	}
 
-	selectCols := `m.id, m.conversation_id, m.sender_id, m.sender_name, m.msg_type,
+	selectCols := `m.id, m.conversation_id, m.sender_id,
+	               COALESCE(NULLIF(ct.remark_name,''), m.sender_name), m.msg_type,
 	               COALESCE(m.content,''), m.is_from_self, m.is_revoked, m.created_at`
 
 	var (
@@ -575,12 +592,14 @@ func (h *Handler) handleMessageSearch(req *Request) *Response {
 				sqlStr = fmt.Sprintf(
 					`SELECT %s FROM messages_fts f
 					 JOIN messages m ON m.id = f.rowid
+					 LEFT JOIN contacts ct ON ct.id = m.sender_id
 					 WHERE f.content MATCH ? AND m.conversation_id = ?`, selectCols)
 				args = []interface{}{params.Query, params.ConversationID}
 			} else {
 				sqlStr = fmt.Sprintf(
 					`SELECT %s FROM messages_fts f
 					 JOIN messages m ON m.id = f.rowid
+					 LEFT JOIN contacts ct ON ct.id = m.sender_id
 					 WHERE f.content MATCH ?`, selectCols)
 				args = []interface{}{params.Query}
 			}
@@ -589,18 +608,20 @@ func (h *Handler) handleMessageSearch(req *Request) *Response {
 			if params.ConversationID != "" {
 				sqlStr = fmt.Sprintf(
 					`SELECT %s FROM messages m
+					 LEFT JOIN contacts ct ON ct.id = m.sender_id
 					 WHERE m.content LIKE ? ESCAPE '\' AND m.conversation_id = ?`, selectCols)
 				args = []interface{}{likeQuery, params.ConversationID}
 			} else {
 				sqlStr = fmt.Sprintf(
 					`SELECT %s FROM messages m
+					 LEFT JOIN contacts ct ON ct.id = m.sender_id
 					 WHERE m.content LIKE ? ESCAPE '\'`, selectCols)
 				args = []interface{}{likeQuery}
 			}
 		}
 	} else {
 		// No text query — use filter-only mode
-		sqlStr = fmt.Sprintf(`SELECT %s FROM messages m WHERE 1=1`, selectCols)
+		sqlStr = fmt.Sprintf(`SELECT %s FROM messages m LEFT JOIN contacts ct ON ct.id = m.sender_id WHERE 1=1`, selectCols)
 		if params.ConversationID != "" {
 			sqlStr += " AND m.conversation_id = ?"
 			args = append(args, params.ConversationID)

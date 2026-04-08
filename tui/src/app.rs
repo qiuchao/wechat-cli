@@ -1,5 +1,6 @@
 use chrono::Datelike;
 use serde::Deserialize;
+use std::collections::HashSet;
 use unicode_width::UnicodeWidthStr;
 
 /// message_scroll 的"底部对齐"哨兵值（足够大，渲染时 clamp 到实际最大）
@@ -399,6 +400,8 @@ pub struct App {
     pub keybindings: std::collections::HashMap<String, String>,
     /// 是否显示账号切换面板
     pub show_account_panel: bool,
+    /// 在当前会话中隐藏的会话 id 集合（仅显示层面，不删数据）
+    pub hidden_convs: HashSet<String>,
 }
 
 impl App {
@@ -484,6 +487,7 @@ impl App {
             vim_mode: false,
             keybindings: std::collections::HashMap::new(),
             show_account_panel: false,
+            hidden_convs: HashSet::new(),
             status_message: "启动中...".to_string(),
             connected: false,
             need_load_conversations: false,
@@ -1659,8 +1663,27 @@ impl App {
         Some((conv.id.clone(), conv.is_muted))
     }
 
+    /// 隐藏当前会话（仅从列表中移除，不删除消息），返回被隐藏的会话 id
+    pub fn hide_current_conv(&mut self) -> Option<String> {
+        let conv = self.conversations.get(self.selected_conversation)?;
+        let id = conv.id.clone();
+        self.hidden_convs.insert(id.clone());
+        // 移动选中到过滤后的下一个可见项
+        let indices = self.filtered_conv_indices();
+        self.selected_conversation = indices.first().copied().unwrap_or(0);
+        Some(id)
+    }
+
     /// 判断某会话是否符合当前 conv_filter
     pub fn conv_matches_filter(&self, conv: &Conversation) -> bool {
+        // 已被用户手动隐藏
+        if self.hidden_convs.contains(&conv.id) {
+            return false;
+        }
+        // last_message 为空且无未读消息，过滤掉（回显空消息产生的脏数据）
+        if conv.last_message.trim().is_empty() && conv.unread_count == 0 {
+            return false;
+        }
         match self.conv_filter {
             0 => conv.conv_type != "official", // 默认：隐藏公众号
             1 => conv.conv_type != "official", // 私聊+群（同上）
