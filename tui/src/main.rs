@@ -1893,16 +1893,22 @@ async fn do_forward(app: &mut App, conn: Option<&DaemonConnection>) {
         return;
     };
 
+    // 只有文本和文章类型可以转发（媒体消息 content 是 XML，无法作为文本转发）
+    let can_forward = |m: &crate::app::Message| -> bool {
+        matches!(m.msg_type.as_str(), "text" | "article") && !m.content.is_empty()
+    };
+
     // 收集待转发的消息列表：批量优先，否则单条
     let msgs: Vec<String> = if !app.forward_messages.is_empty() {
         app.forward_messages
             .drain(..)
-            .filter(|m| !m.content.is_empty())
+            .filter(|m| can_forward(m))
             .map(|m| m.content.clone())
             .collect()
     } else if let Some(msg) = app.forward_message.take() {
-        if msg.content.is_empty() {
-            app.status_message = "无法转发该类型消息".to_string();
+        if !can_forward(&msg) {
+            app.status_message = "该类型消息不支持转发".to_string();
+            app.view_mode = crate::app::ViewMode::Chat;
             return;
         }
         vec![msg.content.clone()]
@@ -2610,9 +2616,7 @@ async fn send_message(app: &mut App, conn: Option<&DaemonConnection>, content: &
 
     // 先乐观地插入本地消息，状态为 Sending
     let reply_to_id = app.reply_to.as_ref().map(|m| m.id).unwrap_or(0);
-    let reply_to_sender = app.reply_to.as_ref().map(|m| {
-        if m.is_from_self { "我".to_string() } else { m.sender_name.clone() }
-    }).unwrap_or_default();
+    let reply_to_sender = app.reply_to.as_ref().map(|m| m.sender_name.clone()).unwrap_or_default();
     let reply_to_content = app.reply_to.as_ref().map(|m| m.content.clone()).unwrap_or_default();
 
     // 构造发往微信的实际内容：有引用时在正文前拼上「发件人: 引用内容」

@@ -470,10 +470,11 @@ func (h *Handler) handleRevokeMessage(req *Request) *Response {
 		return NewErrorResponse(req.ID, -32000, "Database error: "+err.Error())
 	}
 
-	// 先取得原始 content，以便手动更新 FTS 索引
+	// 先检查消息是否存在且是自己发的，同时取得 content 以便更新 FTS 索引
 	var originalContent string
-	_ = accDB.QueryRow(`SELECT COALESCE(content,'') FROM messages WHERE id = ? AND is_from_self = 1`, params.MessageID).Scan(&originalContent)
-	if originalContent == "" {
+	var msgExists int
+	_ = accDB.QueryRow(`SELECT 1, COALESCE(content,'') FROM messages WHERE id = ? AND is_from_self = 1`, params.MessageID).Scan(&msgExists, &originalContent)
+	if msgExists == 0 {
 		// 消息不存在或不是自己发的
 		return NewErrorResponse(req.ID, -32000, "Message not found or not yours")
 	}
@@ -516,7 +517,9 @@ func (h *Handler) handleRevokeMessage(req *Request) *Response {
 	// Real openwechat: attempt to revoke on WeChat server
 	if !h.accountMgr.IsTestMode() {
 		if err := h.accountMgr.RevokeMessage(params.AccountID, params.MessageID); err != nil {
-			logger.Debug("Real revoke failed (may be too old)", "msg_id", params.MessageID, "err", err)
+			logger.Warn("Real revoke failed", "msg_id", params.MessageID, "err", err)
+		} else {
+			logger.Info("Real revoke succeeded", "msg_id", params.MessageID)
 		}
 	}
 

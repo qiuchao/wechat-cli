@@ -284,6 +284,14 @@ func (b *RealBot) Login() error {
 			return fmt.Errorf("wechat login: %w", err)
 		}
 		logger.Info("[Login] QR code login completed successfully")
+		// 扫码登录后手动保存 session，因为新 bot 实例没有绑定 hotReloadStorage
+		if b.storage != nil {
+			if err := bot.DumpTo(b.storage); err != nil {
+				logger.Warn("[Login] failed to dump session after QR login", "err", err)
+			} else {
+				logger.Info("[Login] session saved after QR login")
+			}
+		}
 	}
 
 	logger.Info("[Login] getting current user info...")
@@ -541,6 +549,7 @@ func (b *RealBot) StoreSentMessage(dbMsgID int64, sentMsg *openwechat.SentMessag
 	b.sentMsgMu.Lock()
 	defer b.sentMsgMu.Unlock()
 	b.sentMessages[dbMsgID] = sentMsg
+	logger.Info("[StoreSentMessage] stored", "dbMsgID", dbMsgID, "clientMsgId", sentMsg.ClientMsgId, "svrMsgId", sentMsg.MsgId)
 	// Prune old entries (keep last 200)
 	if len(b.sentMessages) > 200 {
 		for k := range b.sentMessages {
@@ -560,13 +569,23 @@ func (b *RealBot) RevokeMessage(dbMsgID int64) error {
 		delete(b.sentMessages, dbMsgID)
 	}
 	b.sentMsgMu.Unlock()
+	logger.Info("[RevokeMessage] lookup", "dbMsgID", dbMsgID, "found", ok)
 	if !ok || sentMsg == nil {
 		return fmt.Errorf("sent message not found or too old to revoke")
 	}
 	if !sentMsg.CanRevoke() {
 		return fmt.Errorf("message can no longer be revoked (>2 minutes)")
 	}
-	return sentMsg.Revoke()
+	b.mu.RLock()
+	bot := b.bot
+	b.mu.RUnlock()
+	if bot == nil {
+		return fmt.Errorf("not logged in")
+	}
+	// 直接调底层 API，避免 sentMsg.self 为 nil 导致 panic
+	err := bot.Caller.WebWxRevokeMsg(bot.Context(), sentMsg, bot.Storage.Request)
+	logger.Info("[RevokeMessage] result", "dbMsgID", dbMsgID, "err", err)
+	return err
 }
 
 // FileHelper returns the file helper contact (文件传输助手).

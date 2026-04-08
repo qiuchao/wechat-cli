@@ -531,14 +531,8 @@ func (m *Manager) setupRealBotCallbacks(realBot *wechat.RealBot, accountID, name
 		var prevWxID string
 		_ = m.db.MainDB().QueryRow(`SELECT COALESCE(wxid, '') FROM accounts WHERE id = ?`, accountID).Scan(&prevWxID)
 		if prevWxID != "" && prevWxID != user.WxID {
-			logger.Info("[Callbacks] wxid changed, clearing old account data",
+			logger.Warn("[Callbacks] wxid changed (different login?), keeping existing data",
 				"accountID", accountID, "oldWxID", prevWxID, "newWxID", user.WxID)
-			for _, tbl := range []string{"messages", "conversations", "contacts", "media", "friend_requests"} {
-				if _, err := accDB.Exec("DELETE FROM " + tbl); err != nil {
-					logger.Error("[Callbacks] failed to clear table", "table", tbl, "err", err)
-				}
-			}
-			_, _ = accDB.Exec("DELETE FROM messages_fts")
 		}
 
 		_, _ = m.db.MainDB().Exec(
@@ -649,6 +643,31 @@ func (m *Manager) syncContactsAndGroups(realBot *wechat.RealBot, accountID strin
 			if remarkName == "" {
 				remarkName = f.NickName
 			}
+			// 检查是否有旧 UserName 对应同一联系人（nickname+remarkName 相同但 id 不同）
+			// 若有，将旧会话的消息迁移到新 id，删除旧记录，避免重复会话
+			var oldID string
+			_ = accDB.QueryRow(
+				`SELECT id FROM contacts WHERE id != ? AND nickname = ? AND remark_name = ? AND type = 'friend' LIMIT 1`,
+				f.UserName, f.NickName, remarkName,
+			).Scan(&oldID)
+			if oldID != "" {
+				_, _ = accDB.Exec(`DROP TRIGGER IF EXISTS messages_au`)
+				_, _ = accDB.Exec(`DROP TRIGGER IF EXISTS messages_ai`)
+				_, _ = accDB.Exec(`UPDATE messages SET conversation_id = ? WHERE conversation_id = ?`, f.UserName, oldID)
+				// 迁移置顶等状态
+				var isPinned, unreadCount int
+				var lastMsg, lastMsgAt, draft string
+				_ = accDB.QueryRow(`SELECT is_pinned, unread_count, COALESCE(last_message,''), COALESCE(last_message_at,''), COALESCE(draft,'') FROM conversations WHERE id = ?`, oldID).
+					Scan(&isPinned, &unreadCount, &lastMsg, &lastMsgAt, &draft)
+				_, _ = accDB.Exec(`DELETE FROM conversations WHERE id = ?`, oldID)
+				_, _ = accDB.Exec(`DELETE FROM contacts WHERE id = ?`, oldID)
+				// 用旧会话的状态创建新会话
+				_, _ = accDB.Exec(
+					`INSERT OR IGNORE INTO conversations (id, display_name, type, unread_count, is_pinned, last_message, last_message_at, draft, updated_at) VALUES (?, ?, 'private', ?, ?, ?, ?, ?, ?)`,
+					f.UserName, remarkName, unreadCount, isPinned, lastMsg, lastMsgAt, draft, now,
+				)
+				logger.Info("Migrated conversation to new UserName", "old", oldID, "new", f.UserName, "name", remarkName)
+			}
 			_, _ = accDB.Exec(
 				`INSERT OR REPLACE INTO contacts (id, username, nickname, remark_name, avatar_url, signature, sex, province, city, type, updated_at)
 				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'friend', ?)`,
@@ -756,17 +775,35 @@ func (m *Manager) handleRealMessage(accountID string, accDB *sql.DB, msg *wechat
 		conversationID, displayName, convType, now,
 	)
 
-	result, err := accDB.Exec(
-		`INSERT INTO messages (conversation_id, sender_id, sender_name, msg_type, content, extra_data, is_from_self, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		conversationID, msg.SenderID, msg.SenderNickname, msgType, content, extraDataStr,
-		boolToInt(msg.IsSelf), now,
-	)
-	if err != nil {
-		logger.Error("Failed to insert real message", "err", err)
-		return
+	// 自己发的消息：handleSendText 已经插入过一条（有正确 content），
+	// 微信服务器回显时不重复插入，找到最近 30 秒内 content 匹配的那条做关联即可。
+	var msgID int64
+	if msg.IsSelf && content != "" {
+		var existingID int64
+		_ = accDB.QueryRow(
+			`SELECT id FROM messages WHERE conversation_id = ? AND is_from_self = 1 AND content = ? AND created_at >= datetime(?, '-30 seconds') ORDER BY id DESC LIMIT 1`,
+			conversationID, content, now,
+		).Scan(&existingID)
+		if existingID > 0 {
+			msgID = existingID
+			// 存储 SentMessage 供撤回（使用已有的 dbMsgID）
+			goto afterInsert
+		}
 	}
-	msgID, _ := result.LastInsertId()
+	{
+		result, err := accDB.Exec(
+			`INSERT INTO messages (conversation_id, sender_id, sender_name, msg_type, content, extra_data, is_from_self, created_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			conversationID, msg.SenderID, msg.SenderNickname, msgType, content, extraDataStr,
+			boolToInt(msg.IsSelf), now,
+		)
+		if err != nil {
+			logger.Error("Failed to insert real message", "err", err)
+			return
+		}
+		msgID, _ = result.LastInsertId()
+	}
+afterInsert:
 
 	displayContent := content
 	switch msg.MsgType {

@@ -223,11 +223,7 @@ fn render_reply_banner(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) 
                 s
             }
         };
-        let name = if msg.is_from_self {
-            "我".to_string()
-        } else {
-            msg.sender_name.clone()
-        };
+        let name = msg.sender_name.clone();
 
         let line = Line::from(vec![
             Span::styled(
@@ -611,12 +607,12 @@ fn build_message_lines<'a>(
         };
         let time = format_time(&msg.created_at);
 
-        // 发送状态图标
+        // 发送状态图标（仅发送中/失败时显示）
         let status_icon = if msg.is_from_self {
             match &msg.send_status {
                 Some(SendStatus::Sending) => " ⏳",
                 Some(SendStatus::Failed) => " ✗",
-                _ => " ✓",
+                _ => "",
             }
         } else {
             ""

@@ -780,16 +780,24 @@ impl App {
                         .and_then(|v| v.get("article_url").and_then(|u| u.as_str()).map(|s| !s.is_empty()))
                         .unwrap_or(false)
                 };
+                // 只有文本和文章类型支持转发
+                let can_forward = matches!(msg.msg_type.as_str(), "text" | "article");
                 if msg.is_from_self && !msg.is_revoked {
-                    if has_link {
+                    if has_link && can_forward {
                         return vec!["复制文本", "复制链接", "打开链接", "引用回复", "转发消息", "撤回消息"];
                     }
-                    return vec!["复制文本", "引用回复", "转发消息", "撤回消息"];
+                    if can_forward {
+                        return vec!["复制文本", "引用回复", "转发消息", "撤回消息"];
+                    }
+                    return vec!["复制文本", "引用回复", "撤回消息"];
                 }
-                if has_link {
+                if has_link && can_forward {
                     return vec!["复制文本", "复制链接", "打开链接", "引用回复", "转发消息"];
                 }
-                return vec!["复制文本", "引用回复", "转发消息"];
+                if can_forward {
+                    return vec!["复制文本", "引用回复", "转发消息"];
+                }
+                return vec!["复制文本", "引用回复"];
             }
         }
         vec!["复制文本", "引用回复", "转发消息"]
