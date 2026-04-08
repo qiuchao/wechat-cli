@@ -117,9 +117,9 @@ fn render_title_bar(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         Span::styled(" 好友 ", Style::default().fg(theme.dim))
     };
 
-    // 未读消息 badge：有未读才显示
+    // 未读消息 badge：只统计私聊和群，不统计公众号
     let total_unread: i64 = app.conversations.iter()
-        .filter(|c| !c.is_muted)
+        .filter(|c| !c.is_muted && c.conv_type != "official")
         .map(|c| c.unread_count)
         .sum();
     let unread_badge = if total_unread > 0 {

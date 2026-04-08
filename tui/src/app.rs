@@ -1731,7 +1731,17 @@ impl App {
     pub fn fix_conv_types_from_contacts(&mut self) {
         for conv in &mut self.conversations {
             if conv.conv_type == "private" || conv.conv_type.is_empty() {
-                if let Some(contact) = self.contacts.iter().find(|c| c.id == conv.id) {
+                // 先用 id 精确匹配
+                let contact = self.contacts.iter().find(|c| c.id == conv.id)
+                    // id 不匹配时，用 display_name 匹配 official 类型的联系人
+                    .or_else(|| {
+                        self.contacts.iter().find(|c| {
+                            c.contact_type == "official"
+                                && (c.nickname == conv.display_name
+                                    || c.remark_name == conv.display_name)
+                        })
+                    });
+                if let Some(contact) = contact {
                     if !contact.contact_type.is_empty() && contact.contact_type != "private" {
                         conv.conv_type = contact.contact_type.clone();
                     }

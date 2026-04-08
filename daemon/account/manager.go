@@ -721,6 +721,21 @@ func (m *Manager) syncContactsAndGroups(realBot *wechat.RealBot, accountID strin
 				 VALUES (?, ?, ?, ?, ?, 'official', ?)`,
 				mp.UserName, mp.UserName, mp.NickName, mp.NickName, mp.HeadImgUrl, now,
 			)
+			// 用新 UserName 创建/更新会话，type 标记为 official
+			_, _ = accDB.Exec(
+				`INSERT OR IGNORE INTO conversations (id, display_name, type, unread_count, updated_at) VALUES (?, ?, 'official', 0, ?)`,
+				mp.UserName, mp.NickName, now,
+			)
+			_, _ = accDB.Exec(
+				`UPDATE conversations SET type = 'official' WHERE id = ?`, mp.UserName,
+			)
+			// 同样按 nickname 修正旧 UserName 对应的会话 type
+			_, _ = accDB.Exec(
+				`UPDATE conversations SET type = 'official'
+				 WHERE type != 'official' AND display_name = ?
+				 AND id != ?`,
+				mp.NickName, mp.UserName,
+			)
 		}
 		logger.Info("Official accounts synced", "account", accountID, "count", len(mps))
 	}

@@ -586,6 +586,7 @@ fn build_message_lines<'a>(
         // 记录该消息在 lines 中的起始行号
         start_lines.push(lines.len());
 
+
         // 系统消息/拍一拍/群改名/语音通话：居中单行展示
         if matches!(msg.msg_type.as_str(), "system" | "tickle" | "group_rename" | "voip") {
             let text = format!("─ {} ─", msg.content);
@@ -828,7 +829,6 @@ fn build_media_display(hint: &str, content: &str, msg_type: &str) -> String {
             }
         }
         "card" if !content.is_empty() && !looks_like_xml(content) => {
-            // 名片消息 content 可能是格式化好的
             content_or_hint(hint, content)
         }
         _ => hint.to_string(),
