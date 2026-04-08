@@ -779,16 +779,25 @@ func (m *Manager) handleRealMessage(accountID string, accDB *sql.DB, msg *wechat
 	if msg.IsGroup {
 		displayName = msg.GroupName
 	}
-	// 优先从 contacts 表读取正确的类型（公众号在 contacts.type='official'）
-	var contactType string
-	_ = accDB.QueryRow(`SELECT COALESCE(type,'') FROM contacts WHERE id = ?`, conversationID).Scan(&contactType)
-	if contactType != "" {
-		convType = contactType
+	// 公众号消息直接标记为 official
+	if msg.IsOfficial {
+		convType = "official"
+	} else {
+		// 从 contacts 表读取正确的类型（兜底）
+		var contactType string
+		_ = accDB.QueryRow(`SELECT COALESCE(type,'') FROM contacts WHERE id = ?`, conversationID).Scan(&contactType)
+		if contactType == "official" {
+			convType = "official"
+		}
 	}
 	_, _ = accDB.Exec(
 		`INSERT OR IGNORE INTO conversations (id, display_name, type, unread_count, updated_at) VALUES (?, ?, ?, 0, ?)`,
 		conversationID, displayName, convType, now,
 	)
+	// 如果会话已存在但 type 是 private 而实际是 official，纠正过来
+	if convType == "official" {
+		_, _ = accDB.Exec(`UPDATE conversations SET type='official' WHERE id=? AND type!='official'`, conversationID)
+	}
 
 	// 自己发的消息：handleSendText 已经插入过一条（有正确 content），
 	// 微信服务器回显时不重复插入，找到最近 30 秒内 content 匹配的那条做关联即可。

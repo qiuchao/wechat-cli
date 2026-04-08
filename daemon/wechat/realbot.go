@@ -43,6 +43,7 @@ type WeChatMessage struct {
 	SenderNickname string
 	SenderID       string
 	IsGroup        bool
+	IsOfficial     bool // 公众号消息
 	GroupID        string
 	GroupName      string
 	IsSelf         bool
@@ -922,6 +923,9 @@ func (b *RealBot) convertMessage(msg *openwechat.Message) *WeChatMessage {
 	if err == nil {
 		wcMsg.SenderID = sender.UserName
 		wcMsg.SenderNickname = sender.NickName
+		// 公众号判断：VerifyFlag 8/24/136
+		vf := sender.VerifyFlag
+		wcMsg.IsOfficial = !msg.IsSendByGroup() && (vf == 8 || vf == 24 || vf == 136)
 	}
 
 	wcMsg.FromUserName = msg.FromUserName
