@@ -587,17 +587,24 @@ fn build_message_lines<'a>(
         start_lines.push(lines.len());
 
 
-        // 系统消息/拍一拍/群改名/语音通话：居中单行展示
+        // 系统消息/拍一拍/群改名/语音通话：居中展示，支持换行
         if matches!(msg.msg_type.as_str(), "system" | "tickle" | "group_rename" | "voip") {
-            let content_w = UnicodeWidthStr::width(msg.content.as_str());
-            let pad = w.saturating_sub(content_w + 2); // 2 = 两侧各一个空格
-
-            let left = pad / 2;
-            let right = pad - left;
-            let text = format!("{} {} {}", "─".repeat(left.max(1)), msg.content, "─".repeat(right.max(1)));
+            let clean = strip_html_tags(&msg.content);
             let style = Style::default().fg(theme.dim).add_modifier(Modifier::ITALIC);
             let sel_style = if is_selected { style.bg(theme.selected_bg) } else { style };
-            lines.push(Line::from(Span::styled(text, sel_style)));
+            // 每段文本按宽度折行后居中显示
+            for raw_line in clean.lines() {
+                let raw_line = raw_line.trim();
+                if raw_line.is_empty() { continue; }
+                for wrapped in wrap_line(raw_line, w.saturating_sub(4).max(1)) {
+                    let content_w = UnicodeWidthStr::width(wrapped.as_str());
+                    let pad = w.saturating_sub(content_w + 2);
+                    let left = pad / 2;
+                    let right = pad - left;
+                    let text = format!("{} {} {}", "─".repeat(left.max(1)), wrapped, "─".repeat(right.max(1)));
+                    lines.push(Line::from(Span::styled(text, sel_style)));
+                }
+            }
             lines.push(Line::from(""));
             continue;
         }
@@ -888,6 +895,30 @@ fn push_time_separator<'a>(lines: &mut Vec<Line<'a>>, label: &str, w: usize, sub
     let full = format!("{}{}{}", left_line, inner, right_line);
 
     lines.push(Line::from(Span::styled(full, style)));
+}
+
+/// 去除字符串中的 HTML/XML 标签（含微信自定义标签如 <_wc_custom_link_>），
+/// 保留标签内的文本内容，清理多余空白。
+fn strip_html_tags(s: &str) -> String {
+    let mut result = String::new();
+    let mut in_tag = false;
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '<' {
+            in_tag = true;
+        } else if ch == '>' {
+            in_tag = false;
+            // 标签结束后加个空格，避免前后文字粘连
+            if result.ends_with(|c: char| !c.is_whitespace()) {
+                result.push(' ');
+            }
+        } else if !in_tag {
+            result.push(ch);
+        }
+    }
+    // 合并连续空白，去首尾空格
+    let collapsed: String = result.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed
 }
 
 /// 按显示宽度折行，正确处理中文等双宽字符。

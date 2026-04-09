@@ -716,26 +716,47 @@ func (m *Manager) syncContactsAndGroups(realBot *wechat.RealBot, accountID strin
 		logger.Warn("Failed to sync official accounts", "account", accountID, "err", err)
 	} else {
 		for _, mp := range mps {
+			// 查找同名旧记录（nickname 相同但 id 不同），迁移后删除，避免重复
+			rows, _ := accDB.Query(
+				`SELECT id FROM contacts WHERE id != ? AND nickname = ? AND type = 'official'`,
+				mp.UserName, mp.NickName,
+			)
+			var oldIDs []string
+			for rows.Next() {
+				var oldID string
+				if rows.Scan(&oldID) == nil {
+					oldIDs = append(oldIDs, oldID)
+				}
+			}
+			rows.Close()
+			for _, oldID := range oldIDs {
+				// 迁移消息
+				_, _ = accDB.Exec(`UPDATE messages SET conversation_id = ? WHERE conversation_id = ?`, mp.UserName, oldID)
+				// 迁移会话状态（置顶、未读等）
+				var isPinned, unreadCount int
+				var lastMsg, lastMsgAt, draft string
+				_ = accDB.QueryRow(
+					`SELECT is_pinned, unread_count, COALESCE(last_message,''), COALESCE(last_message_at,''), COALESCE(draft,'') FROM conversations WHERE id = ?`, oldID,
+				).Scan(&isPinned, &unreadCount, &lastMsg, &lastMsgAt, &draft)
+				_, _ = accDB.Exec(`DELETE FROM conversations WHERE id = ?`, oldID)
+				_, _ = accDB.Exec(`DELETE FROM contacts WHERE id = ?`, oldID)
+				// 用旧会话状态初始化新会话（若尚未存在）
+				_, _ = accDB.Exec(
+					`INSERT OR IGNORE INTO conversations (id, display_name, type, unread_count, is_pinned, last_message, last_message_at, draft, updated_at) VALUES (?, ?, 'official', ?, ?, ?, ?, ?, ?)`,
+					mp.UserName, mp.NickName, unreadCount, isPinned, lastMsg, lastMsgAt, draft, now,
+				)
+				logger.Info("Migrated official account to new UserName", "old", oldID, "new", mp.UserName, "name", mp.NickName)
+			}
 			_, _ = accDB.Exec(
 				`INSERT OR REPLACE INTO contacts (id, username, nickname, remark_name, avatar_url, type, updated_at)
 				 VALUES (?, ?, ?, ?, ?, 'official', ?)`,
 				mp.UserName, mp.UserName, mp.NickName, mp.NickName, mp.HeadImgUrl, now,
 			)
-			// 用新 UserName 创建/更新会话，type 标记为 official
 			_, _ = accDB.Exec(
 				`INSERT OR IGNORE INTO conversations (id, display_name, type, unread_count, updated_at) VALUES (?, ?, 'official', 0, ?)`,
 				mp.UserName, mp.NickName, now,
 			)
-			_, _ = accDB.Exec(
-				`UPDATE conversations SET type = 'official' WHERE id = ?`, mp.UserName,
-			)
-			// 同样按 nickname 修正旧 UserName 对应的会话 type
-			_, _ = accDB.Exec(
-				`UPDATE conversations SET type = 'official'
-				 WHERE type != 'official' AND display_name = ?
-				 AND id != ?`,
-				mp.NickName, mp.UserName,
-			)
+			_, _ = accDB.Exec(`UPDATE conversations SET type = 'official' WHERE id = ?`, mp.UserName)
 		}
 		logger.Info("Official accounts synced", "account", accountID, "count", len(mps))
 	}
