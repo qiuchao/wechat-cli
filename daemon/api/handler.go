@@ -759,6 +759,7 @@ func (h *Handler) handleContactList(req *Request) *Response {
 		return NewErrorResponse(req.ID, -32000, "Database error: "+err.Error())
 	}
 
+	// 查询 contacts 表（好友 + 公众号）
 	rows, err := accDB.Query(
 		`SELECT id, COALESCE(username, ''), COALESCE(nickname, ''), COALESCE(remark_name, ''), COALESCE(avatar_url, ''),
 		        COALESCE(type, ''), COALESCE(signature, ''), COALESCE(sex, 0), COALESCE(province, ''), COALESCE(city, ''),
@@ -794,6 +795,35 @@ func (h *Handler) handleContactList(req *Request) *Response {
 			"star":        star == 1,
 			"updated_at":  updatedAt,
 		})
+	}
+	rows.Close()
+
+	// 合并群组（来自 conversations 表，type='group'）
+	groupRows, err := accDB.Query(
+		`SELECT id, COALESCE(display_name, '') FROM conversations WHERE type = 'group' ORDER BY display_name`,
+	)
+	if err == nil {
+		defer groupRows.Close()
+		for groupRows.Next() {
+			var gid, gname string
+			if groupRows.Scan(&gid, &gname) == nil {
+				contacts = append(contacts, map[string]interface{}{
+					"id":          gid,
+					"username":    gid,
+					"nickname":    gname,
+					"remark_name": "",
+					"avatar_url":  "",
+					"type":        "group",
+					"signature":   "",
+					"sex":         0,
+					"province":    "",
+					"city":        "",
+					"country":     "",
+					"star":        false,
+					"updated_at":  "",
+				})
+			}
+		}
 	}
 
 	if contacts == nil {

@@ -478,6 +478,7 @@ async fn handle_key(
             } else {
                 save_current_draft(app, conn).await;
                 app.open_contacts();
+                load_contacts_filtered(app, conn).await;
             }
             return;
         }
@@ -3124,10 +3125,41 @@ async fn load_contacts_filtered(app: &mut App, conn: Option<&DaemonConnection>) 
                     .iter()
                     .filter_map(|v| serde_json::from_value::<Contact>(v.clone()).ok())
                     .collect();
+
+                // 如果 daemon 没有返回群组（旧版本），从 conversations 补充
+                let has_groups = contacts.iter().any(|c| c.contact_type == "group");
+                if !has_groups {
+                    for conv in &app.conversations {
+                        if conv.conv_type == "group" {
+                            contacts.push(Contact {
+                                id: conv.id.clone(),
+                                username: conv.id.clone(),
+                                nickname: conv.display_name.clone(),
+                                remark_name: String::new(),
+                                avatar_url: String::new(),
+                                contact_type: "group".to_string(),
+                                signature: String::new(),
+                                sex: 0,
+                                province: String::new(),
+                                city: String::new(),
+                                country: String::new(),
+                                star: false,
+                                updated_at: String::new(),
+                            });
+                        }
+                    }
+                }
+
                 if !app.contact_type_filter.is_empty() {
                     let filter = app.contact_type_filter.clone();
                     contacts.retain(|c| c.contact_type == filter);
                 }
+                // 按显示名排序
+                contacts.sort_by(|a, b| {
+                    let na = if a.remark_name.is_empty() { &a.nickname } else { &a.remark_name };
+                    let nb = if b.remark_name.is_empty() { &b.nickname } else { &b.remark_name };
+                    na.cmp(nb)
+                });
                 app.contacts = contacts;
                 app.contact_selected = 0;
                 app.contact_filtered = (0..app.contacts.len()).collect();

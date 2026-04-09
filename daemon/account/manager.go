@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -690,6 +691,26 @@ func (m *Manager) syncContactsAndGroups(realBot *wechat.RealBot, accountID strin
 		logger.Error("Failed to sync groups", "account", accountID, "err", err)
 	} else {
 		for _, g := range groups {
+			// 检查是否有同名旧记录（UserName 变了），若有则迁移消息和状态后删除旧记录
+			var oldID string
+			_ = accDB.QueryRow(
+				`SELECT id FROM conversations WHERE id != ? AND display_name = ? AND type = 'group' LIMIT 1`,
+				g.UserName, g.NickName,
+			).Scan(&oldID)
+			if oldID != "" {
+				_, _ = accDB.Exec(`UPDATE messages SET conversation_id = ? WHERE conversation_id = ?`, g.UserName, oldID)
+				var isPinned, unreadCount int
+				var lastMsg, lastMsgAt, draft string
+				_ = accDB.QueryRow(
+					`SELECT is_pinned, unread_count, COALESCE(last_message,''), COALESCE(last_message_at,''), COALESCE(draft,'') FROM conversations WHERE id = ?`, oldID,
+				).Scan(&isPinned, &unreadCount, &lastMsg, &lastMsgAt, &draft)
+				_, _ = accDB.Exec(`DELETE FROM conversations WHERE id = ?`, oldID)
+				_, _ = accDB.Exec(
+					`INSERT OR IGNORE INTO conversations (id, display_name, type, unread_count, is_pinned, last_message, last_message_at, draft, updated_at) VALUES (?, ?, 'group', ?, ?, ?, ?, ?, ?)`,
+					g.UserName, g.NickName, unreadCount, isPinned, lastMsg, lastMsgAt, draft, now,
+				)
+				logger.Info("Migrated group to new UserName", "old", oldID, "new", g.UserName, "name", g.NickName)
+			}
 			_, _ = accDB.Exec(
 				`INSERT OR IGNORE INTO conversations (id, display_name, type, unread_count, updated_at) VALUES (?, ?, 'group', 0, ?)`,
 				g.UserName, g.NickName, now,
@@ -698,7 +719,6 @@ func (m *Manager) syncContactsAndGroups(realBot *wechat.RealBot, accountID strin
 				`UPDATE conversations SET display_name = ?, updated_at = ? WHERE id = ?`,
 				g.NickName, now, g.UserName,
 			)
-			// 同步手机端置顶状态
 			if g.IsPin() {
 				_, _ = accDB.Exec(`UPDATE conversations SET is_pinned = 1 WHERE id = ?`, g.UserName)
 			}
@@ -1291,10 +1311,71 @@ func (m *Manager) SendTextAndStore(accountID, conversationID, text string, dbMsg
 		return nil
 	}
 	sentMsg, err := ctx.RealBot.SendTextByUsername(conversationID, text)
+	if err != nil && strings.HasPrefix(conversationID, "@@") {
+		// 群组 UserName 每次登录都会变，尝试从当前 session 的群列表里找同名群重试
+		if newID, found := m.findCurrentGroupID(accountID, conversationID); found && newID != conversationID {
+			logger.Info("Retrying send with new group UserName", "old", conversationID, "new", newID)
+			sentMsg, err = ctx.RealBot.SendTextByUsername(newID, text)
+			if err == nil {
+				// 更新数据库里的群 id
+				m.migrateGroupID(accountID, conversationID, newID)
+			}
+		}
+	}
 	if err == nil && sentMsg != nil {
 		ctx.RealBot.StoreSentMessage(dbMsgID, sentMsg)
 	}
 	return err
+}
+
+// findCurrentGroupID 在当前 session 的群列表里，根据数据库里的旧 UserName 找对应的新 UserName（按 display_name 匹配）
+func (m *Manager) findCurrentGroupID(accountID, oldGroupID string) (string, bool) {
+	m.mu.RLock()
+	ctx, ok := m.accounts[accountID]
+	m.mu.RUnlock()
+	if !ok || ctx.RealBot == nil {
+		return "", false
+	}
+	// 先从数据库查旧 id 对应的群名
+	accDB, err := m.db.AccountDB(accountID)
+	if err != nil {
+		return "", false
+	}
+	var displayName string
+	if err := accDB.QueryRow(`SELECT COALESCE(display_name,'') FROM conversations WHERE id = ?`, oldGroupID).Scan(&displayName); err != nil || displayName == "" {
+		return "", false
+	}
+	// 从当前 bot session 的群列表中查找同名群
+	groups, err := ctx.RealBot.Groups()
+	if err != nil {
+		return "", false
+	}
+	for _, g := range groups {
+		if g.NickName == displayName {
+			return g.UserName, true
+		}
+	}
+	return "", false
+}
+
+// migrateGroupID 将数据库里旧群 UserName 的会话和消息迁移到新 UserName
+func (m *Manager) migrateGroupID(accountID, oldID, newID string) {
+	accDB, err := m.db.AccountDB(accountID)
+	if err != nil {
+		return
+	}
+	now := time.Now().Format(time.RFC3339)
+	_, _ = accDB.Exec(`UPDATE messages SET conversation_id = ? WHERE conversation_id = ?`, newID, oldID)
+	var isPinned, unreadCount int
+	var lastMsg, lastMsgAt, draft, displayName string
+	_ = accDB.QueryRow(`SELECT is_pinned, unread_count, COALESCE(last_message,''), COALESCE(last_message_at,''), COALESCE(draft,''), COALESCE(display_name,'') FROM conversations WHERE id = ?`, oldID).
+		Scan(&isPinned, &unreadCount, &lastMsg, &lastMsgAt, &draft, &displayName)
+	_, _ = accDB.Exec(`DELETE FROM conversations WHERE id = ?`, oldID)
+	_, _ = accDB.Exec(
+		`INSERT OR IGNORE INTO conversations (id, display_name, type, unread_count, is_pinned, last_message, last_message_at, draft, updated_at) VALUES (?, ?, 'group', ?, ?, ?, ?, ?, ?)`,
+		newID, displayName, unreadCount, isPinned, lastMsg, lastMsgAt, draft, now,
+	)
+	logger.Info("Migrated group to new UserName", "old", oldID, "new", newID, "name", displayName)
 }
 
 // SendImage sends an image via real WeChat bot.
