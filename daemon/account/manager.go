@@ -652,7 +652,9 @@ func deleteConversationWithMessages(accDB *sql.DB, convID string) {
 	_, _ = accDB.Exec(`DELETE FROM conversations WHERE id = ?`, convID)
 }
 
-// pruneContactsType 删除指定 type 且 id 不在 keep 集合中的联系人行
+// pruneContactsType 删除指定 type 且 id 不在 keep 集合中的联系人行。
+// 对于群组（group）：若该 id 在 messages 表中仍有记录，则保留 contact 条目，
+// 避免 WeChat API 仅返回部分群时把历史群聊的联系人信息错误清除。
 func pruneContactsType(accDB *sql.DB, contactType string, keep map[string]bool) int {
 	rows, err := accDB.Query(`SELECT id FROM contacts WHERE type = ?`, contactType)
 	if err != nil {
@@ -667,6 +669,14 @@ func pruneContactsType(accDB *sql.DB, contactType string, keep map[string]bool) 
 		}
 		if keep[id] {
 			continue
+		}
+		// 群聊：有历史消息就保留，不因 API 未返回而删除
+		if contactType == "group" {
+			var cnt int
+			_ = accDB.QueryRow(`SELECT COUNT(1) FROM messages WHERE conversation_id = ? LIMIT 1`, id).Scan(&cnt)
+			if cnt > 0 {
+				continue
+			}
 		}
 		if _, err := accDB.Exec(`DELETE FROM contacts WHERE id = ?`, id); err == nil {
 			n++
@@ -709,6 +719,12 @@ func pruneGroupConversations(accDB *sql.DB, keep map[string]bool) int {
 			continue
 		}
 		if keep[id] {
+			continue
+		}
+		// 有历史消息的群会话不删除，避免 WeChat API 仅返回部分群时丢失聊天记录
+		var cnt int
+		_ = accDB.QueryRow(`SELECT COUNT(1) FROM messages WHERE conversation_id = ? LIMIT 1`, id).Scan(&cnt)
+		if cnt > 0 {
 			continue
 		}
 		deleteConversationWithMessages(accDB, id)
@@ -951,14 +967,7 @@ func repairOrphanConversationsForKeptIDs(accDB *sql.DB, keep map[string]bool, no
 		if displayName == "" {
 			displayName = strings.TrimSpace(nick)
 		}
-		if displayName == "" && lastMsg != "" {
-			r := []rune(lastMsg)
-			if len(r) > 40 {
-				displayName = string(r[:40]) + "…"
-			} else {
-				displayName = lastMsg
-			}
-		}
+		// 不用消息内容作为 displayName 兜底（可能是 XML 等脏数据），宁可留空等 sync 写入真实名称
 		if displayName == "" {
 			displayName = cid
 		}
@@ -1053,14 +1062,17 @@ func (m *Manager) syncContactsAndGroups(realBot *wechat.RealBot, accountID strin
 		for _, g := range groups {
 			groupSet[g.UserName] = true
 			keepSessionIDs[g.UserName] = true
-			_, _ = accDB.Exec(
-				`INSERT OR IGNORE INTO conversations (id, display_name, type, unread_count, updated_at) VALUES (?, ?, 'group', 0, ?)`,
-				g.UserName, g.NickName, now,
-			)
+		_, _ = accDB.Exec(
+			`INSERT OR IGNORE INTO conversations (id, display_name, type, unread_count, updated_at) VALUES (?, ?, 'group', 0, ?)`,
+			g.UserName, g.NickName, now,
+		)
+		// 只在 NickName 非空时更新，避免 API 返回空名称时清掉已有的正确群名
+		if strings.TrimSpace(g.NickName) != "" {
 			_, _ = accDB.Exec(
 				`UPDATE conversations SET display_name = ?, updated_at = ? WHERE id = ?`,
 				g.NickName, now, g.UserName,
 			)
+		}
 			if g.IsPin() {
 				_, _ = accDB.Exec(`UPDATE conversations SET is_pinned = 1 WHERE id = ?`, g.UserName)
 			}
@@ -1082,6 +1094,14 @@ func (m *Manager) syncContactsAndGroups(realBot *wechat.RealBot, accountID strin
 		if ngc > 0 || ngv > 0 {
 			logger.Info("Pruned stale groups", "account", accountID, "contactsRemoved", ngc, "groupConvsRemoved", ngv)
 		}
+		// 修复 display_name 为空的群：从 contacts.nickname 补全，确保群名始终可见
+		_, _ = accDB.Exec(`
+			UPDATE conversations SET display_name = (
+				SELECT COALESCE(NULLIF(TRIM(nickname),''), id) FROM contacts WHERE contacts.id = conversations.id
+			)
+			WHERE type = 'group'
+			  AND (display_name IS NULL OR TRIM(display_name) = '' OR INSTR(display_name, '<?xml') > 0)
+			  AND EXISTS (SELECT 1 FROM contacts WHERE contacts.id = conversations.id)`)
 		logger.Info("Groups synced", "account", accountID, "count", len(groups))
 	}
 
@@ -1202,22 +1222,26 @@ func (m *Manager) handleRealMessage(accountID string, accDB *sql.DB, msg *wechat
 	} else {
 		convType = "private"
 	}
-	// 群名优先用 GroupName；私聊优先用 SenderNickname；两者若为空则从 contacts 表补，再空就留空等 sync 写入
+	// display_name 统一从 contacts 表取（备注 > 昵称），不使用消息字段：
+	// - 群聊 GroupName 可能为空或含 XML；私聊 SenderNickname 在自己发消息时是自己的名字，会写错对方会话名
 	var displayName string
 	if msg.IsGroup {
+		// 群名：优先 GroupName，再从 contacts 表补，均为空则留空等 sync
 		displayName = strings.TrimSpace(msg.GroupName)
-	} else {
-		displayName = strings.TrimSpace(msg.SenderNickname)
-	}
-	// GroupName 为空时，从 contacts 表兜底取群昵称，避免把发送者 id 或消息内容写成群名
-	if displayName == "" || strings.Contains(displayName, "<?xml") {
-		var contactNick string
-		_ = accDB.QueryRow(`SELECT COALESCE(NULLIF(nickname,''), '') FROM contacts WHERE id = ?`, conversationID).Scan(&contactNick)
-		if strings.TrimSpace(contactNick) != "" {
-			displayName = strings.TrimSpace(contactNick)
-		} else {
-			displayName = "" // 宁可留空，等下次 contacts sync 写入真实群名
+		if displayName == "" || strings.Contains(displayName, "<?xml") {
+			var contactNick string
+			_ = accDB.QueryRow(`SELECT COALESCE(NULLIF(nickname,''), '') FROM contacts WHERE id = ?`, conversationID).Scan(&contactNick)
+			if strings.TrimSpace(contactNick) != "" {
+				displayName = strings.TrimSpace(contactNick)
+			} else {
+				displayName = ""
+			}
 		}
+	} else {
+		// 私聊：只从 contacts 表取对方的备注/昵称，绝不使用 SenderNickname（自送消息时 SenderNickname 是自己的名字）
+		var contactName string
+		_ = accDB.QueryRow(`SELECT COALESCE(NULLIF(remark_name,''), NULLIF(nickname,''), '') FROM contacts WHERE id = ?`, conversationID).Scan(&contactName)
+		displayName = strings.TrimSpace(contactName)
 	}
 	// 公众号消息直接标记为 official
 	if msg.IsOfficial {
@@ -1401,7 +1425,19 @@ afterInsert:
 		var displayName string
 		var dbConvType string
 		var unreadCount, isPinned int
-		row := accDB.QueryRow(`SELECT display_name, COALESCE(type,''), unread_count, COALESCE(is_pinned,0) FROM conversations WHERE id = ?`, conversationID)
+		row := accDB.QueryRow(`
+			SELECT COALESCE(
+				       NULLIF(TRIM(COALESCE(ct.remark_name,'')), ''),
+				       CASE WHEN TRIM(COALESCE(c.display_name,'')) != '' AND INSTR(c.display_name,'<?xml') = 0
+				            THEN c.display_name ELSE NULL END,
+				       NULLIF(TRIM(COALESCE(ct.nickname,'')), ''),
+				       c.id),
+			       COALESCE(NULLIF(ct.type,''), c.type, ''),
+			       c.unread_count,
+			       COALESCE(c.is_pinned, 0)
+			FROM conversations c
+			LEFT JOIN contacts ct ON ct.id = c.id
+			WHERE c.id = ?`, conversationID)
 		_ = row.Scan(&displayName, &dbConvType, &unreadCount, &isPinned)
 
 		server.BroadcastEvent("event.conversation_updated", map[string]interface{}{

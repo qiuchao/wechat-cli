@@ -268,6 +268,8 @@ pub struct App {
     pub unread_marker_count: i64,
     /// 未读分割线对应的消息索引（该索引及之后的消息是未读的）
     pub unread_marker_index: Option<usize>,
+    /// 消息加载后等待首帧渲染完毕再滚动到第一条未读消息
+    pub scroll_to_unread_pending: bool,
 
     pub selected_message: Option<usize>,
     pub message_action: MessageAction,
@@ -427,6 +429,7 @@ impl App {
             msg_start_lines: std::cell::Cell::new(Vec::new()),
             unread_marker_count: 0,
             unread_marker_index: None,
+            scroll_to_unread_pending: false,
             selected_message: None,
             message_action: MessageAction::None,
             reply_to: None,

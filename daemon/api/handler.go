@@ -209,9 +209,9 @@ func (h *Handler) handleConversationList(req *Request) *Response {
 	rows, err := accDB.Query(
 		`SELECT c.id,
 		        COALESCE(
+		            NULLIF(TRIM(COALESCE(ct.remark_name,'')),''),
 		            CASE WHEN TRIM(COALESCE(c.display_name,'')) != '' AND INSTR(c.display_name,'<?xml') = 0
 		                 THEN c.display_name ELSE NULL END,
-		            NULLIF(TRIM(COALESCE(ct.remark_name,'')),''),
 		            NULLIF(TRIM(COALESCE(ct.nickname,'')),''),
 		            c.id),
 		        COALESCE(NULLIF(ct.type,''), c.type),

@@ -285,6 +285,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         terminal.draw(|f| ui::render(f, &app, &theme))?;
 
+        // 首帧渲染完毕后，msg_start_lines 已由渲染层填充，此时可精确滚动到第一条未读消息
+        if app.scroll_to_unread_pending {
+            if let Some(marker_idx) = app.unread_marker_index {
+                app.selected_message = Some(marker_idx);
+                app.ensure_selected_visible();
+                app.selected_message = None;
+            }
+            app.scroll_to_unread_pending = false;
+        }
+
         let Some(event) = event_rx.recv().await else {
             break;
         };
@@ -2165,15 +2175,11 @@ async fn load_messages(app: &mut App, conn: Option<&DaemonConnection>) {
                     if uc > 0 && uc < total {
                         let marker_idx = total - uc;
                         app.unread_marker_index = Some(marker_idx);
-                        // 选中未读分割线前最后一条已读消息（marker_idx - 1），
-                        // 再调用 ensure_selected_visible 让视口跳到未读分割线附近
-                        app.selected_message = if marker_idx > 0 { Some(marker_idx - 1) } else { Some(0) };
-                        // 更新行高估算后再算视口
-                        app.update_msg_layout(40, 6); // 临时估算，下一帧会被精确覆盖
-                        app.ensure_selected_visible();
-                        app.selected_message = None;
+                        // 首帧渲染后由主循环执行精确滚动（此时 msg_start_lines 还是空的，无法立即计算）
+                        app.scroll_to_unread_pending = true;
                     } else {
                         app.unread_marker_index = None;
+                        app.scroll_to_unread_pending = false;
                     }
                 }
             }
