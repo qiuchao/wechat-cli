@@ -22,7 +22,16 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
 
     // 引用 banner 高度 + 多行输入高度（自动伸缩，最多 input_max_lines 行）
     let reply_height: u16 = if app.reply_to.is_some() { 2 } else { 0 };
-    let content_lines = app.input_line_count().max(1);
+    // 计算包含长行折行后的视觉行数
+    let inner_w = area.width.saturating_sub(2) as usize; // border 左右各 1
+    let content_lines: usize = if inner_w == 0 {
+        app.input_line_count().max(1)
+    } else {
+        app.input_lines.iter()
+            .map(|line| wrap_line(line, inner_w).len())
+            .sum::<usize>()
+            .max(1)
+    };
     let visible_lines = content_lines.min(app.input_max_lines) as u16;
     let input_height = visible_lines + 2; // +2 for border
 
@@ -256,9 +265,9 @@ fn render_input(
         && (app.focus_pane == FocusPane::InputBox || is_editing);
 
     let active_border = if is_editing { theme.title } else { border_color };
-
-    // 未聚焦时与主背景保持一致，聚焦/编辑时用输入框专属背景
     let effective_input_bg = if input_focused { theme.input_bg } else { theme.bg };
+
+    let inner_w = area.width.saturating_sub(2) as usize;
 
     // 标题显示当前行/总行数（多行时）
     let total_lines = app.input_lines.len();
@@ -307,40 +316,74 @@ fn render_input(
     let inner_h = area.height.saturating_sub(2) as usize;
     let scroll = app.input_scroll;
 
-    // 有顶部提示行时实际内容区少 1 行
     let has_top_hint = scroll > 0;
     let content_h = if has_top_hint { inner_h.saturating_sub(1) } else { inner_h };
 
-    // 写回实际视口高度，供 scroll_input_to_cursor 下次使用
     app.input_viewport_h.set(content_h.max(1));
 
     let end = (scroll + content_h).min(app.input_lines.len());
 
-    // 只渲染可见的行切片
-    let mut lines: Vec<Line> = Vec::new();
+    // 将逻辑行折行为视觉行，同时计算光标位置
+    let style = Style::default().fg(theme.input_fg).bg(effective_input_bg);
+    let mut visual_lines: Vec<Line> = Vec::new();
+    let mut cursor_visual_y: usize = 0;
+    let mut cursor_visual_x: usize = 0;
+    let mut found_cursor = false;
 
-    // 顶部省略提示
     if has_top_hint {
-        lines.push(Line::from(Span::styled(
+        visual_lines.push(Line::from(Span::styled(
             format!("  ┄┄ 上方还有 {} 行 ┄┄", scroll),
             Style::default().fg(theme.dim),
         )));
     }
 
-    let style = Style::default().fg(theme.input_fg).bg(effective_input_bg);
-    for raw_line in &app.input_lines[scroll..end] {
-        lines.push(Line::from(Span::styled(raw_line.clone(), style)));
+    for logical_row in scroll..end {
+        let raw_line = &app.input_lines[logical_row];
+        let wrapped = if inner_w > 0 { wrap_line(raw_line, inner_w) } else { vec![raw_line.clone()] };
+
+        // 计算光标在此逻辑行的视觉位置
+        if is_editing && logical_row == app.input_row && !found_cursor {
+            let before_cursor: String = raw_line.chars().take(app.cursor_position).collect();
+            let before_w = UnicodeWidthStr::width(before_cursor.as_str());
+            let mut accum_w = 0usize;
+            for (wi, seg) in wrapped.iter().enumerate() {
+                let seg_w = UnicodeWidthStr::width(seg.as_str());
+                if accum_w + seg_w >= before_w {
+                    cursor_visual_y = visual_lines.len() + wi;
+                    cursor_visual_x = before_w - accum_w;
+                    found_cursor = true;
+                    break;
+                }
+                accum_w += seg_w;
+            }
+            if !found_cursor {
+                cursor_visual_y = visual_lines.len() + wrapped.len().saturating_sub(1);
+                cursor_visual_x = before_w.saturating_sub(accum_w);
+                found_cursor = true;
+            }
+        }
+
+        for seg in &wrapped {
+            visual_lines.push(Line::from(Span::styled(seg.clone(), style)));
+        }
+
+        if visual_lines.len() >= content_h + (if has_top_hint { 1 } else { 0 }) {
+            break;
+        }
     }
 
-    frame.render_widget(Paragraph::new(Text::from(lines)).block(block), area);
+    // 截断到可见高度
+    let max_vis = inner_h;
+    if visual_lines.len() > max_vis {
+        visual_lines.truncate(max_vis);
+    }
+
+    frame.render_widget(Paragraph::new(Text::from(visual_lines)).block(block), area);
 
     if is_editing {
-        // 光标 y：border(1) + 顶部省略行(if any) + (cursor_row - scroll)
-        let top_hint: u16 = if has_top_hint { 1 } else { 0 };
-        let cursor_y_in_box = (app.input_row - scroll) as u16;
-        let x = area.x + 1 + app.visual_cursor_position() as u16;
-        let y = area.y + 1 + top_hint + cursor_y_in_box;
-        if y < area.y + area.height.saturating_sub(1) {
+        let x = area.x + 1 + cursor_visual_x as u16;
+        let y = area.y + 1 + cursor_visual_y as u16;
+        if y < area.y + area.height.saturating_sub(1) && x < area.x + area.width.saturating_sub(1) {
             frame.set_cursor_position((x, y));
         }
     }

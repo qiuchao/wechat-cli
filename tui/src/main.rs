@@ -270,6 +270,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     loop {
+        // 每帧绘制前：确保 selected_conversation 与 current_conversation_id 同步
+        if app.view_mode == ViewMode::Chat {
+            app.sync_selected_to_current();
+        }
         // 每帧绘制前更新消息布局（视口高度、行高估算），供滚动逻辑使用
         {
             let term_size = terminal.size()?;
@@ -598,6 +602,17 @@ async fn handle_key_conv_list(
                 open_filtered_conversation(app, conn).await;
             }
         }
+        // n：下一个未读会话（当前 Tab 筛选内，列表顺序向下后循环）
+        KeyCode::Char('n') if modifiers == KeyModifiers::NONE => {
+            if app.move_conv_filtered_next_unread() {
+                if app.view_mode == ViewMode::Chat {
+                    save_current_draft(app, conn).await;
+                    open_filtered_conversation(app, conn).await;
+                }
+            } else {
+                app.status_message = "当前列表下没有其它未读会话".to_string();
+            }
+        }
         KeyCode::PageDown => {
             let indices = app.filtered_conv_indices();
             if !indices.is_empty() {
@@ -664,6 +679,10 @@ async fn handle_key_conv_list(
         // d：从列表中隐藏当前会话（不删消息，重启后恢复）
         KeyCode::Char('d') if modifiers == KeyModifiers::NONE => {
             app.hide_current_conv();
+        }
+        // D：彻底删除当前会话及全部聊天记录（不可恢复）
+        KeyCode::Char('D') => {
+            delete_conversation(app, conn).await;
         }
         KeyCode::Enter => {
             save_current_draft(app, conn).await;
@@ -742,6 +761,10 @@ async fn handle_key_contacts(
             app.contact_focus = ContactFocus::Detail;
         }
         // 1/2/3/4：分类过滤（全部/好友/群/公众号）
+        // Ctrl+R：从微信重新同步通讯录并清理本地多余联系人/群
+        (ContactFocus::List, KeyCode::Char('r')) if modifiers.contains(KeyModifiers::CONTROL) => {
+            sync_contacts_from_wechat(app, conn).await;
+        }
         (ContactFocus::List, KeyCode::Char('1')) => {
             app.contact_type_filter = String::new();
             app.contact_filter.clear();
@@ -1397,8 +1420,12 @@ async fn execute_command(
         "members" | "m" => {
             load_group_members_full(app, conn).await;
         }
-        // /contacts [all|friend|group|official]
+        // /contacts [all|friend|group|official]  或 /contacts sync 从微信重拉通讯录并清理脏数据
         "contacts" | "c" => {
+            if arg == "sync" {
+                sync_contacts_from_wechat(app, conn).await;
+                return;
+            }
             let filter = match arg {
                 "friend" | "f" => "friend",
                 "group" | "g" => "group",
@@ -1485,6 +1512,10 @@ async fn execute_command(
                     }
                 }
             }
+        }
+        // /delete - 删除当前会话及全部聊天记录（不可恢复）
+        "delete" | "del" => {
+            delete_conversation(app, conn).await;
         }
         // /creategroup <topic> - create a new group
         "creategroup" => {
@@ -2280,6 +2311,52 @@ async fn mute_conversation(
         json!({"account_id": aid, "conversation_id": conv_id, "muted": muted}),
     ).await;
     app.status_message = if muted { "已静音".to_string() } else { "已取消静音".to_string() };
+}
+
+// ─── 删除会话 ──────────────────────────────────────────────────────────────────
+
+async fn delete_conversation(app: &mut App, conn: Option<&DaemonConnection>) {
+    let cid = match app.current_conversation_id.clone()
+        .or_else(|| app.conversations.get(app.selected_conversation).map(|c| c.id.clone()))
+    {
+        Some(id) => id,
+        None => {
+            app.status_message = "没有选中的会话".to_string();
+            return;
+        }
+    };
+    let (Some(c), Some(aid)) = (conn, app.account_id.as_deref()) else {
+        app.status_message = "未连接 daemon".to_string();
+        return;
+    };
+    let display = app.conversations.iter()
+        .find(|cv| cv.id == cid)
+        .map(|cv| cv.display_name.clone())
+        .unwrap_or_else(|| cid.clone());
+
+    match c.send_request(
+        "conversation.delete",
+        json!({"account_id": aid, "conversation_id": cid}),
+    ).await {
+        Ok(_) => {
+            // 从内存列表里移除
+            app.conversations.retain(|cv| cv.id != cid);
+            // 若当前聊天就是被删的会话，退出聊天视图
+            if app.current_conversation_id.as_deref() == Some(&cid) {
+                app.close_chat();
+                app.messages.clear();
+                app.current_conversation_id = None;
+            }
+            // 修正 selected_conversation 边界
+            if app.selected_conversation >= app.conversations.len() && !app.conversations.is_empty() {
+                app.selected_conversation = app.conversations.len() - 1;
+            }
+            app.status_message = format!("已删除「{}」及全部聊天记录", display);
+        }
+        Err(e) => {
+            app.status_message = format!("删除失败: {}", e);
+        }
+    }
 }
 
 // ─── 消息重试 ──────────────────────────────────────────────────────────────────
@@ -3111,6 +3188,27 @@ async fn load_group_members_full(app: &mut App, conn: Option<&DaemonConnection>)
 
 // ─── 联系人分类加载 ────────────────────────────────────────────────────────────
 
+async fn sync_contacts_from_wechat(app: &mut App, conn: Option<&DaemonConnection>) {
+    let (Some(c), Some(aid)) = (conn, app.account_id.as_deref()) else {
+        app.status_message = "未连接".to_string();
+        return;
+    };
+    app.status_message = "正在从微信同步通讯录…".to_string();
+    match c
+        .send_request("contact.sync", json!({"account_id": aid}))
+        .await
+    {
+        Ok(_) => {
+            app.status_message = "通讯录已同步并清理".to_string();
+            load_contacts_filtered(app, conn).await;
+            app.need_load_conversations = true;
+        }
+        Err(e) => {
+            app.status_message = format!("通讯录同步失败: {}", e);
+        }
+    }
+}
+
 async fn load_contacts_filtered(app: &mut App, conn: Option<&DaemonConnection>) {
     let (Some(c), Some(aid)) = (conn, app.account_id.as_deref()) else {
         return;
@@ -3125,30 +3223,6 @@ async fn load_contacts_filtered(app: &mut App, conn: Option<&DaemonConnection>) 
                     .iter()
                     .filter_map(|v| serde_json::from_value::<Contact>(v.clone()).ok())
                     .collect();
-
-                // 如果 daemon 没有返回群组（旧版本），从 conversations 补充
-                let has_groups = contacts.iter().any(|c| c.contact_type == "group");
-                if !has_groups {
-                    for conv in &app.conversations {
-                        if conv.conv_type == "group" {
-                            contacts.push(Contact {
-                                id: conv.id.clone(),
-                                username: conv.id.clone(),
-                                nickname: conv.display_name.clone(),
-                                remark_name: String::new(),
-                                avatar_url: String::new(),
-                                contact_type: "group".to_string(),
-                                signature: String::new(),
-                                sex: 0,
-                                province: String::new(),
-                                city: String::new(),
-                                country: String::new(),
-                                star: false,
-                                updated_at: String::new(),
-                            });
-                        }
-                    }
-                }
 
                 if !app.contact_type_filter.is_empty() {
                     let filter = app.contact_type_filter.clone();

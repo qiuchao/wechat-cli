@@ -188,7 +188,7 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         "输入备注名 │ Enter 保存 │ Esc 取消"
     } else {
         match &app.contact_focus {
-            ContactFocus::List => "j/k 导航 │ 1全部 2好友 3群 4公众号 │ 输入筛选 │ Enter 发起会话 │ Ctrl+E 备注 │ Tab 切换",
+            ContactFocus::List => "j/k 导航 │ 1全部 2好友 3群 4公众号 │ Ctrl+R 同步微信通讯录 │ 输入筛选 │ Enter 发起 │ Ctrl+E 备注 │ Tab",
             ContactFocus::Detail => "Enter 发起会话 │ Ctrl+E 设置备注 │ Tab 切换 │ F2/Esc 返回",
         }
     };
@@ -199,9 +199,9 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         (ViewMode::AutoReply, _, _, _) =>
             "j/k 导航 │ Space 启用/禁用 │ d 删除 │ Esc 返回",
         (ViewMode::Conversations, _, _, _) =>
-            "j/k 导航 │ Enter 打开 │ P 置顶 │ M 静音 │ F2 好友 │ F3 请求 │ / 命令 │ Ctrl+F 搜索 │ q 退出",
+            "j/k 导航 │ n 下一未读 │ Enter 打开 │ P 置顶 │ M 静音 │ F2 好友 │ F3 请求 │ / 命令 │ Ctrl+F 搜索 │ q 退出",
         (ViewMode::Chat, InputMode::Normal, FocusPane::ConversationList, _) =>
-            "Tab 切换面板 │ P 置顶 │ M 静音 │ F2 好友 │ Esc 返回",
+            "Tab 切换面板 │ n 下一未读 │ P 置顶 │ M 静音 │ F2 好友 │ Esc 返回",
         (ViewMode::Chat, InputMode::Normal, FocusPane::MessageList, MessageAction::None)
             if app.multi_select_mode =>
             "空格 勾选/取消 │ j/k 移动 │ Enter/f 转发所选 │ Esc 退出多选",
@@ -601,6 +601,8 @@ fn render_help(frame: &mut Frame, area: Rect, theme: &Theme) {
         )),
         Line::from("  j / ↓       下一个会话"),
         Line::from("  k / ↑       上一个会话"),
+        Line::from("  n           跳到下一个未读会话（列表内循环）"),
+        Line::from("  Ctrl+R      好友列表：从微信同步通讯录并清理脏数据"),
         Line::from("  Enter       打开会话（自动保存草稿）"),
         Line::from("  P           置顶/取消置顶"),
         Line::from("  M           静音/取消静音"),
@@ -621,6 +623,8 @@ fn render_help(frame: &mut Frame, area: Rect, theme: &Theme) {
         Line::from("  Tab         切换列表/详情焦点"),
         Line::from("  Enter       发起与该好友的会话"),
         Line::from("  Ctrl+E      设置好友备注"),
+        Line::from("  Ctrl+R      从微信重新同步通讯录（清理无效群/联系人）"),
+        Line::from("  /contacts sync  同上（命令方式）"),
         Line::from("  F2 / Esc    返回会话界面"),
         Line::from(""),
         Line::from(Span::styled(

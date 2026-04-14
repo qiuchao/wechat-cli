@@ -110,7 +110,21 @@ fn render_contact_list(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) 
         return;
     }
 
-    let inner_width = area.width.saturating_sub(4) as usize;
+    let inner = block.inner(area);
+    let reserve_hint = focused && inner.height > 1;
+    let list_h = if reserve_hint {
+        inner.height.saturating_sub(1)
+    } else {
+        inner.height
+    };
+    let list_area = Rect {
+        x: inner.x,
+        y: inner.y,
+        width: inner.width,
+        height: list_h.max(1),
+    };
+    let inner_width = list_area.width.saturating_sub(2).max(1) as usize;
+
     let items: Vec<ListItem> = app
         .contact_filtered
         .iter()
@@ -132,30 +146,42 @@ fn render_contact_list(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) 
     }
 
     let list = List::new(items)
-        .block(block)
         .highlight_style(Style::default().bg(theme.selected_bg))
         .highlight_symbol("▸ ");
 
     let mut state = ListState::default();
     state.select(Some(app.contact_selected));
 
-    frame.render_stateful_widget(list, area, &mut state);
+    frame.render_widget(block, area);
+    frame.render_stateful_widget(list, list_area, &mut state);
 
-    // 过滤输入提示行（底部内嵌）
-    if focused {
+    if reserve_hint {
+        let hint_area = Rect {
+            x: inner.x,
+            y: inner.y + list_h,
+            width: inner.width,
+            height: 1,
+        };
         let hint = if app.contact_filter.is_empty() {
             " 输入字母快速筛选...".to_string()
         } else {
             format!(" 筛选: {}█", app.contact_filter)
         };
-        let hint_area = Rect {
-            x: area.x + 1,
-            y: area.y + area.height.saturating_sub(2),
-            width: area.width.saturating_sub(2),
-            height: 1,
-        };
+        let fill_w = hint_area.width as usize;
+        let hint_w = UnicodeWidthStr::width(hint.as_str());
+        let pad = fill_w.saturating_sub(hint_w);
+        let line = Line::from(vec![
+            Span::styled(
+                hint,
+                Style::default().fg(theme.dim).bg(theme.bg),
+            ),
+            Span::styled(
+                " ".repeat(pad),
+                Style::default().bg(theme.bg),
+            ),
+        ]);
         frame.render_widget(
-            Paragraph::new(Span::styled(hint, Style::default().fg(theme.dim))),
+            Paragraph::new(line).style(Style::default().bg(theme.bg)),
             hint_area,
         );
     }

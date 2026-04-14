@@ -1,4 +1,4 @@
-.PHONY: build build-daemon build-tui clean run-daemon run-tui fmt test deploy-prod
+.PHONY: build build-daemon build-tui clean run-daemon run-tui fmt test deploy-prod deploy-prod-force sync-release-bins
 
 PROD_DIR := $(HOME)/Applications/wechat-cli
 
@@ -39,8 +39,17 @@ test:
 	cd daemon && go test ./...
 	cd tui && cargo test
 
-# 部署生产环境到 ~/wechat-cli/
-# 编译 + 复制二进制 + 生成配置文件
+# 仅同步 bin 内已编译二进制到发布目录（不覆盖已有 config.toml / tui.toml）
+sync-release-bins:
+	@echo "Syncing binaries to $(PROD_DIR)..."
+	@mkdir -p $(PROD_DIR)
+	@test -f bin/wechat-daemon || (echo "Missing bin/wechat-daemon — run make build-daemon first" && false)
+	@test -f bin/wechat-tui || (echo "Missing bin/wechat-tui — run make build-tui first" && false)
+	@cp -f bin/wechat-daemon $(PROD_DIR)/wechat-daemon
+	@cp -f bin/wechat-tui $(PROD_DIR)/wechat-tui
+	@echo "Done. Release daemon/TUI use $(PROD_DIR)/config.toml and tui.toml (port/data_dir 与仓库开发配置可不同)."
+
+# 部署发布目录：编译 + 复制二进制 +（若不存在）生成配置文件
 deploy-prod: build
 	@echo "Deploying to $(PROD_DIR)..."
 	@mkdir -p $(PROD_DIR)

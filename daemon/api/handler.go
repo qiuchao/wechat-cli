@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"sort"
 	"strings"
 	"time"
 
@@ -56,6 +57,8 @@ func (h *Handler) HandleRequest(client *Client, req *Request) *Response {
 		return h.handleSaveDraft(req)
 	case "contact.list":
 		return h.handleContactList(req)
+	case "contact.sync":
+		return h.handleContactSync(req)
 	case "contact.members":
 		return h.handleContactMembers(req)
 	case "contact.set_remark":
@@ -118,6 +121,8 @@ func (h *Handler) HandleRequest(client *Client, req *Request) *Response {
 		return h.handleEmojiList(req)
 	case "session.dump":
 		return h.handleSessionDump(req)
+	case "conversation.delete":
+		return h.handleConversationDelete(req)
 	default:
 		return NewErrorResponse(req.ID, -32601, fmt.Sprintf("Method not found: %s", req.Method))
 	}
@@ -200,14 +205,21 @@ func (h *Handler) handleConversationList(req *Request) *Response {
 		return NewErrorResponse(req.ID, -32000, "Database error: "+err.Error())
 	}
 
+	// 会话列表：含 conversations 表中的行，且满足「有预览/未读/草稿/置顶」**或** messages 里仍有记录（避免 c.last_message 空导致整段历史从列表消失）
 	rows, err := accDB.Query(
 		`SELECT c.id,
-		        COALESCE(NULLIF(c.display_name,''), NULLIF(ct.remark_name,''), NULLIF(ct.nickname,''), c.id),
+		        COALESCE(
+		            CASE WHEN TRIM(COALESCE(c.display_name,'')) != '' AND INSTR(c.display_name,'<?xml') = 0
+		                 THEN c.display_name ELSE NULL END,
+		            NULLIF(TRIM(COALESCE(ct.remark_name,'')),''),
+		            NULLIF(TRIM(COALESCE(ct.nickname,'')),''),
+		            c.id),
 		        COALESCE(NULLIF(ct.type,''), c.type),
-		        COALESCE(c.last_message, ''),
-		        COALESCE(c.last_message_at, ''),
+		        COALESCE(NULLIF(TRIM(COALESCE(c.last_message,'')), ''), COALESCE(lm.content, ''), ''),
+		        COALESCE(NULLIF(TRIM(COALESCE(c.last_message_at,'')), ''), COALESCE(lm.created_at, ''), ''),
 		        c.unread_count,
 		        c.is_pinned,
+		        COALESCE(c.is_muted, 0),
 		        COALESCE(c.draft, ''),
 		        COALESCE(c.updated_at, ''),
 		        COALESCE(lm.sender_name, ''),
@@ -217,24 +229,23 @@ func (h *Handler) handleConversationList(req *Request) *Response {
 		 LEFT JOIN messages lm ON lm.id = (
 		     SELECT id FROM messages WHERE conversation_id = c.id ORDER BY id DESC LIMIT 1
 		 )
-		 WHERE (c.last_message IS NOT NULL AND c.last_message != '')
+		 WHERE (c.last_message IS NOT NULL AND TRIM(c.last_message) != '')
 		    OR c.unread_count > 0
-		    OR c.draft != '' AND c.draft IS NOT NULL
-		 ORDER BY c.is_pinned DESC, c.last_message_at DESC`,
+		    OR (TRIM(COALESCE(c.draft,'')) != '')
+		    OR COALESCE(c.is_pinned, 0) != 0
+		    OR EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id LIMIT 1)`,
 	)
 	if err != nil {
 		return NewErrorResponse(req.ID, -32000, "Query error: "+err.Error())
 	}
-	defer rows.Close()
 
+	seen := make(map[string]struct{})
 	var conversations []map[string]interface{}
-	for rows.Next() {
-		var id, displayName, convType, lastMsg, lastMsgAt, draft, updatedAt, lastSenderName string
-		var unreadCount, isPinned, lastIsFromSelf int
-		if err := rows.Scan(&id, &displayName, &convType, &lastMsg, &lastMsgAt, &unreadCount, &isPinned, &draft, &updatedAt, &lastSenderName, &lastIsFromSelf); err != nil {
-			logger.Error("Failed to scan conversation", "err", err)
-			continue
+	appendRow := func(id, displayName, convType, lastMsg, lastMsgAt, draft, updatedAt, lastSenderName string, unreadCount, isPinned, isMuted, lastIsFromSelf int) {
+		if _, ok := seen[id]; ok {
+			return
 		}
+		seen[id] = struct{}{}
 		conversations = append(conversations, map[string]interface{}{
 			"id":                 id,
 			"display_name":       displayName,
@@ -243,12 +254,77 @@ func (h *Handler) handleConversationList(req *Request) *Response {
 			"last_message_at":    lastMsgAt,
 			"unread_count":       unreadCount,
 			"is_pinned":          isPinned == 1,
+			"is_muted":           isMuted == 1,
 			"draft":              draft,
 			"updated_at":         updatedAt,
 			"last_sender_name":   lastSenderName,
 			"last_is_from_self":  lastIsFromSelf == 1,
 		})
 	}
+
+	for rows.Next() {
+		var id, displayName, convType, lastMsg, lastMsgAt, draft, updatedAt, lastSenderName string
+		var unreadCount, isPinned, isMuted, lastIsFromSelf int
+		if err := rows.Scan(&id, &displayName, &convType, &lastMsg, &lastMsgAt, &unreadCount, &isPinned, &isMuted, &draft, &updatedAt, &lastSenderName, &lastIsFromSelf); err != nil {
+			logger.Error("Failed to scan conversation", "err", err)
+			continue
+		}
+		appendRow(id, displayName, convType, lastMsg, lastMsgAt, draft, updatedAt, lastSenderName, unreadCount, isPinned, isMuted, lastIsFromSelf)
+	}
+	rows.Close()
+
+	// 仅有 messages、无 conversations 行的「悬空」会话（多为历史 room id 迁移/合并遗留），否则 TUI 永远无法点进加载记录
+	// display_name 只从 contacts 表取昵称/备注，找不到时用 conversation_id 自身（不用消息内容，避免 XML 被当作群名）
+	orphanRows, err := accDB.Query(
+		`SELECT o.conversation_id,
+		        COALESCE(NULLIF(TRIM(COALESCE(ct.remark_name,'')),''),
+		                 NULLIF(TRIM(COALESCE(ct.nickname,'')),''),
+		                 o.conversation_id),
+		        COALESCE(NULLIF(ct.type,''), CASE WHEN o.conversation_id LIKE '@@%' THEN 'group' ELSE 'private' END),
+		        COALESCE(lm.content, ''),
+		        COALESCE(lm.created_at, ''),
+		        0,
+		        0,
+		        0,
+		        '',
+		        COALESCE(lm.created_at, ''),
+		        COALESCE(lm.sender_name, ''),
+		        COALESCE(lm.is_from_self, 0)
+		 FROM (
+		     SELECT DISTINCT m.conversation_id
+		     FROM messages m
+		     LEFT JOIN conversations c ON c.id = m.conversation_id
+		     WHERE c.id IS NULL
+		 ) o
+		 LEFT JOIN contacts ct ON ct.id = o.conversation_id
+		 JOIN messages lm ON lm.id = (
+		     SELECT id FROM messages WHERE conversation_id = o.conversation_id ORDER BY id DESC LIMIT 1
+		 )`,
+	)
+	if err != nil {
+		return NewErrorResponse(req.ID, -32000, "Query error (orphan conversations): "+err.Error())
+	}
+	defer orphanRows.Close()
+	for orphanRows.Next() {
+		var id, displayName, convType, lastMsg, lastMsgAt, draft, updatedAt, lastSenderName string
+		var unreadCount, isPinned, isMuted, lastIsFromSelf int
+		if err := orphanRows.Scan(&id, &displayName, &convType, &lastMsg, &lastMsgAt, &unreadCount, &isPinned, &isMuted, &draft, &updatedAt, &lastSenderName, &lastIsFromSelf); err != nil {
+			logger.Error("Failed to scan orphan conversation", "err", err)
+			continue
+		}
+		appendRow(id, displayName, convType, lastMsg, lastMsgAt, draft, updatedAt, lastSenderName, unreadCount, isPinned, isMuted, lastIsFromSelf)
+	}
+
+	sort.Slice(conversations, func(i, j int) bool {
+		pi, _ := conversations[i]["is_pinned"].(bool)
+		pj, _ := conversations[j]["is_pinned"].(bool)
+		if pi != pj {
+			return pi && !pj
+		}
+		ti, _ := conversations[i]["last_message_at"].(string)
+		tj, _ := conversations[j]["last_message_at"].(string)
+		return ti > tj
+	})
 
 	if conversations == nil {
 		conversations = []map[string]interface{}{}
@@ -798,33 +874,7 @@ func (h *Handler) handleContactList(req *Request) *Response {
 	}
 	rows.Close()
 
-	// 合并群组（来自 conversations 表，type='group'）
-	groupRows, err := accDB.Query(
-		`SELECT id, COALESCE(display_name, '') FROM conversations WHERE type = 'group' ORDER BY display_name`,
-	)
-	if err == nil {
-		defer groupRows.Close()
-		for groupRows.Next() {
-			var gid, gname string
-			if groupRows.Scan(&gid, &gname) == nil {
-				contacts = append(contacts, map[string]interface{}{
-					"id":          gid,
-					"username":    gid,
-					"nickname":    gname,
-					"remark_name": "",
-					"avatar_url":  "",
-					"type":        "group",
-					"signature":   "",
-					"sex":         0,
-					"province":    "",
-					"city":        "",
-					"country":     "",
-					"star":        false,
-					"updated_at":  "",
-				})
-			}
-		}
-	}
+	// 群组仅来自 contacts（登录同步时写入），不再合并 conversations，避免已退群/脏数据重复出现
 
 	if contacts == nil {
 		contacts = []map[string]interface{}{}
@@ -833,6 +883,22 @@ func (h *Handler) handleContactList(req *Request) *Response {
 	return NewResponse(req.ID, map[string]interface{}{
 		"contacts": contacts,
 	})
+}
+
+func (h *Handler) handleContactSync(req *Request) *Response {
+	var params struct {
+		AccountID string `json:"account_id"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return NewErrorResponse(req.ID, -32602, "Invalid params: "+err.Error())
+	}
+	if params.AccountID == "" {
+		return NewErrorResponse(req.ID, -32602, "account_id is required")
+	}
+	if err := h.accountMgr.SyncContactsFromWeChat(params.AccountID); err != nil {
+		return NewErrorResponse(req.ID, -32000, err.Error())
+	}
+	return NewResponse(req.ID, map[string]interface{}{"ok": true})
 }
 
 func (h *Handler) handleMessageExport(req *Request) *Response {
@@ -1272,6 +1338,30 @@ func (h *Handler) handleConversationMute(req *Request) *Response {
 	}
 	_, _ = accDB.Exec(`UPDATE conversations SET is_muted = ? WHERE id = ?`, muteVal, params.ConversationID)
 	return NewResponse(req.ID, map[string]interface{}{"muted": params.Muted})
+}
+
+func (h *Handler) handleConversationDelete(req *Request) *Response {
+	var params struct {
+		AccountID      string `json:"account_id"`
+		ConversationID string `json:"conversation_id"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return NewErrorResponse(req.ID, -32602, "Invalid params: "+err.Error())
+	}
+	if params.AccountID == "" || params.ConversationID == "" {
+		return NewErrorResponse(req.ID, -32602, "account_id and conversation_id are required")
+	}
+	accDB, err := h.db.AccountDB(params.AccountID)
+	if err != nil {
+		return NewErrorResponse(req.ID, -32000, "Database error: "+err.Error())
+	}
+	cid := params.ConversationID
+	_, _ = accDB.Exec(`DELETE FROM media WHERE message_id IN (SELECT id FROM messages WHERE conversation_id = ?)`, cid)
+	_, _ = accDB.Exec(`DELETE FROM messages WHERE conversation_id = ?`, cid)
+	_, _ = accDB.Exec(`DELETE FROM notification_settings WHERE conversation_id = ?`, cid)
+	_, _ = accDB.Exec(`DELETE FROM conversations WHERE id = ?`, cid)
+	logger.Info("[RPC] conversation.delete", "account", params.AccountID, "conversation", cid)
+	return NewResponse(req.ID, map[string]interface{}{"deleted": true, "conversation_id": cid})
 }
 
 // ─── 好友请求 ──────────────────────────────────────────────────────────────────

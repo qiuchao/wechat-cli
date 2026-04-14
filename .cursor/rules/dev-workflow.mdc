@@ -1,41 +1,29 @@
 ---
-description: 开发环境工作流：后台daemon与前台TUI分离
+description: 开发与发布工作流（详细版见仓库根目录 AGENTS.md）
 alwaysApply: true
 ---
 
-# 开发工作流
+# 开发与发布工作流
 
-## 重要规则
+完整说明见 **`/Users/andy/github/wechat-cli/AGENTS.md`**，以下为速查摘要。
 
-开发时**只负责构建并重启后台daemon**，TUI由用户自己在终端里启动。
+## 两套环境
 
-## 后台daemon操作
+- **开发**：仓库 `bin/`，端口 8081，数据 `data/test/`，配置 `config.test.toml`。
+- **发布**：`~/Applications/wechat-cli/`，端口 8082，数据 `~/.wechat-cli-prod/`，配置同目录 `config.toml` + `tui.toml`。
 
-需要更新daemon时，执行：
+## 标准操作
 
 ```bash
 cd /Users/andy/github/wechat-cli
-make build-daemon && pkill -f wechat-daemon; sleep 0.5 && nohup ./bin/wechat-daemon > /tmp/wechat-daemon.log 2>&1 &
+make build && make sync-release-bins
 ```
 
-验证daemon已启动：
+## 硬性约束
 
-```bash
-cat /tmp/wechat-daemon.log
-```
-
-## 不要做的事
-
-- **不要**启动TUI（`make run-tui` 或 `./bin/wechat-tui`）
-- **不要**帮用户启动 TUI，只需告知用户自己运行 `make run-tui` 或 `./bin/wechat-tui`
-- **不要**在 git commit 备注末尾加 "Made-with: Cursor" 或任何工具署名
-
-## TUI构建
-
-如果需要构建TUI，只构建不运行：
-
-```bash
-make build-tui
-```
-
-然后告知用户重新运行 `./bin/wechat-tui`。
+1. **未经用户授权不得重启 daemon**；授权后在 `cd ~/Applications/wechat-cli` 下执行。
+2. **不得启动 TUI**；只编译 + 同步，告知用户自行重启。
+3. 改完代码必须 **编译 + 同步到发布目录**，不能只留在 `bin/`。
+4. **不混淆**开发/发布环境的端口、数据目录、配置。
+5. 不主动 commit；commit 消息不加工具署名。
+6. 始终用**中文**回复。

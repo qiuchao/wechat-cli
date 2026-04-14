@@ -632,14 +632,368 @@ func (m *Manager) setupRealBotCallbacks(realBot *wechat.RealBot, accountID, name
 	}
 }
 
+// 系统/特殊私聊会话：不在好友列表里也要保留
+var systemPrivateConversationIDs = map[string]bool{
+	"filehelper":           true,
+	"weixin":               true,
+	"fmessage":             true,
+	"medianote":            true,
+	"floatbottle":          true,
+	"qmessage":             true,
+	"brandsessionholder":   true,
+	"newsapp":              true,
+	"notification_messages": true,
+}
+
+func deleteConversationWithMessages(accDB *sql.DB, convID string) {
+	_, _ = accDB.Exec(`DELETE FROM media WHERE message_id IN (SELECT id FROM messages WHERE conversation_id = ?)`, convID)
+	_, _ = accDB.Exec(`DELETE FROM messages WHERE conversation_id = ?`, convID)
+	_, _ = accDB.Exec(`DELETE FROM notification_settings WHERE conversation_id = ?`, convID)
+	_, _ = accDB.Exec(`DELETE FROM conversations WHERE id = ?`, convID)
+}
+
+// pruneContactsType 删除指定 type 且 id 不在 keep 集合中的联系人行
+func pruneContactsType(accDB *sql.DB, contactType string, keep map[string]bool) int {
+	rows, err := accDB.Query(`SELECT id FROM contacts WHERE type = ?`, contactType)
+	if err != nil {
+		return 0
+	}
+	defer rows.Close()
+	n := 0
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) != nil {
+			continue
+		}
+		if keep[id] {
+			continue
+		}
+		if _, err := accDB.Exec(`DELETE FROM contacts WHERE id = ?`, id); err == nil {
+			n++
+		}
+	}
+	return n
+}
+
+func prunePrivateConversations(accDB *sql.DB, friendSet map[string]bool) int {
+	rows, err := accDB.Query(`SELECT id FROM conversations WHERE type = 'private'`)
+	if err != nil {
+		return 0
+	}
+	defer rows.Close()
+	n := 0
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) != nil {
+			continue
+		}
+		if friendSet[id] || systemPrivateConversationIDs[id] {
+			continue
+		}
+		deleteConversationWithMessages(accDB, id)
+		n++
+	}
+	return n
+}
+
+func pruneGroupConversations(accDB *sql.DB, keep map[string]bool) int {
+	rows, err := accDB.Query(`SELECT id FROM conversations WHERE type = 'group'`)
+	if err != nil {
+		return 0
+	}
+	defer rows.Close()
+	n := 0
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) != nil {
+			continue
+		}
+		if keep[id] {
+			continue
+		}
+		deleteConversationWithMessages(accDB, id)
+		n++
+	}
+	return n
+}
+
+func pruneOfficialConversations(accDB *sql.DB, keep map[string]bool) int {
+	rows, err := accDB.Query(`SELECT id FROM conversations WHERE type = 'official'`)
+	if err != nil {
+		return 0
+	}
+	defer rows.Close()
+	n := 0
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) != nil {
+			continue
+		}
+		if keep[id] {
+			continue
+		}
+		deleteConversationWithMessages(accDB, id)
+		n++
+	}
+	return n
+}
+
+// normalizeGroupName 用于合并「同一群、因 UserName 变更产生的多条记录」（去首尾空白、合并连续空白）
+func normalizeGroupName(n string) string {
+	n = strings.TrimSpace(n)
+	if n == "" {
+		return ""
+	}
+	return strings.Join(strings.Fields(n), " ")
+}
+
+// mergeGroupIntoCanonical 把 fromID 的群消息与会话状态并入 toID，再删除 from 的联系人与会话（to 为当前微信返回的规范 id）
+func mergeGroupIntoCanonical(accDB *sql.DB, fromID, toID, displayName string, now string) {
+	if fromID == toID || fromID == "" || toID == "" {
+		return
+	}
+
+	readConv := func(tx *sql.Tx, id string) (ok bool, pinned, unread int, lastMsg, lastAt, draft string) {
+		row := tx.QueryRow(`SELECT COALESCE(is_pinned,0), COALESCE(unread_count,0), COALESCE(last_message,''), COALESCE(last_message_at,''), COALESCE(draft,'') FROM conversations WHERE id = ?`, id)
+		if err := row.Scan(&pinned, &unread, &lastMsg, &lastAt, &draft); err != nil {
+			return false, 0, 0, "", "", ""
+		}
+		return true, pinned, unread, lastMsg, lastAt, draft
+	}
+
+	tx, err := accDB.Begin()
+	if err != nil {
+		logger.Error("mergeGroupIntoCanonical: begin tx failed", "err", err)
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	fromOK, fp, fu, flm, fla, fd := readConv(tx, fromID)
+	toOK, tp, tu, tlm, tla, td := readConv(tx, toID)
+
+	if _, err := tx.Exec(`UPDATE messages SET conversation_id = ? WHERE conversation_id = ?`, toID, fromID); err != nil {
+		logger.Error("mergeGroupIntoCanonical: update messages failed", "from", fromID, "to", toID, "err", err)
+		return
+	}
+	var rem int64
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM messages WHERE conversation_id = ?`, fromID).Scan(&rem); err != nil {
+		logger.Error("mergeGroupIntoCanonical: count remaining failed", "from", fromID, "err", err)
+		return
+	}
+	if rem > 0 {
+		logger.Error("mergeGroupIntoCanonical: messages still on fromID after update, aborting merge", "from", fromID, "to", toID, "remaining", rem)
+		return
+	}
+
+	pin := fp
+	if tp > pin {
+		pin = tp
+	}
+	unread := fu + tu
+	lastMsg, lastAt := tlm, tla
+	if fromOK && (!toOK || fla > tla) {
+		lastMsg, lastAt = flm, fla
+	}
+	draft := td
+	if fd != "" {
+		draft = fd
+	}
+
+	if _, err := tx.Exec(`DELETE FROM notification_settings WHERE conversation_id = ?`, fromID); err != nil {
+		logger.Error("mergeGroupIntoCanonical: delete notification_settings failed", "from", fromID, "err", err)
+		return
+	}
+	if _, err := tx.Exec(`DELETE FROM conversations WHERE id = ?`, fromID); err != nil {
+		logger.Error("mergeGroupIntoCanonical: delete conversation failed", "from", fromID, "err", err)
+		return
+	}
+	if _, err := tx.Exec(`DELETE FROM contacts WHERE id = ?`, fromID); err != nil {
+		logger.Error("mergeGroupIntoCanonical: delete contact failed", "from", fromID, "err", err)
+		return
+	}
+
+	if toOK {
+		if _, err := tx.Exec(
+			`UPDATE conversations SET display_name = ?, type = 'group', is_pinned = ?, unread_count = ?, last_message = ?, last_message_at = ?, draft = ?, updated_at = ? WHERE id = ?`,
+			displayName, pin, unread, lastMsg, lastAt, draft, now, toID,
+		); err != nil {
+			logger.Error("mergeGroupIntoCanonical: update target conversation failed", "to", toID, "err", err)
+			return
+		}
+	} else {
+		if _, err := tx.Exec(
+			`INSERT INTO conversations (id, display_name, type, unread_count, is_pinned, last_message, last_message_at, draft, updated_at) VALUES (?, ?, 'group', ?, ?, ?, ?, ?, ?)`,
+			toID, displayName, unread, pin, lastMsg, lastAt, draft, now,
+		); err != nil {
+			logger.Error("mergeGroupIntoCanonical: insert target conversation failed", "to", toID, "err", err)
+			return
+		}
+	}
+	if _, err := tx.Exec(`UPDATE contacts SET nickname = ?, updated_at = ? WHERE id = ? AND type = 'group'`, displayName, now, toID); err != nil {
+		logger.Error("mergeGroupIntoCanonical: update contact failed", "to", toID, "err", err)
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		logger.Error("mergeGroupIntoCanonical: commit failed", "err", err)
+		return
+	}
+	logger.Info("Merged duplicate group conversation", "from", fromID, "into", toID, "displayName", displayName)
+}
+
+// dedupeGroupsByNormalizedName 在 prune 之前执行：同名（规范化后）只保留 API 列表中先出现的那一个 UserName，其余并入该 id
+func dedupeGroupsByNormalizedName(accDB *sql.DB, groups []*openwechat.Group, now string) int {
+	if len(groups) == 0 {
+		return 0
+	}
+	canonID := make(map[string]string)
+	canonNick := make(map[string]string)
+	for _, g := range groups {
+		k := normalizeGroupName(g.NickName)
+		if k == "" {
+			continue
+		}
+		if _, ok := canonID[k]; !ok {
+			canonID[k] = g.UserName
+			canonNick[k] = g.NickName
+		}
+	}
+	merged := 0
+	for _, g := range groups {
+		k := normalizeGroupName(g.NickName)
+		toID := canonID[k]
+		if toID == "" || g.UserName == toID {
+			continue
+		}
+		mergeGroupIntoCanonical(accDB, g.UserName, toID, canonNick[k], now)
+		merged++
+	}
+	rows, err := accDB.Query(`SELECT id, COALESCE(nickname,'') FROM contacts WHERE type = 'group'`)
+	if err != nil {
+		return merged
+	}
+	defer rows.Close()
+	type pair struct {
+		id, nick string
+	}
+	var pairs []pair
+	for rows.Next() {
+		var id, nick string
+		if rows.Scan(&id, &nick) != nil {
+			continue
+		}
+		pairs = append(pairs, pair{id, nick})
+	}
+	for _, p := range pairs {
+		k := normalizeGroupName(p.nick)
+		toID := canonID[k]
+		if toID == "" || p.id == toID {
+			continue
+		}
+		mergeGroupIntoCanonical(accDB, p.id, toID, canonNick[k], now)
+		merged++
+	}
+	return merged
+}
+
+// repairOrphanConversationsForKeptIDs 为「messages 里仍有、但 conversations 行丢失」且会话 id 仍在当前同步 keep 集合中的记录补会话行。
+// 不在 keep 中的悬空消息不恢复，避免把已退群/已删会话的历史误挂回列表后又被 prune 整段删库。
+func repairOrphanConversationsForKeptIDs(accDB *sql.DB, keep map[string]bool, now, accountID string) int {
+	if len(keep) == 0 {
+		return 0
+	}
+	rows, err := accDB.Query(`
+		SELECT DISTINCT m.conversation_id FROM messages m
+		LEFT JOIN conversations c ON c.id = m.conversation_id
+		WHERE c.id IS NULL`)
+	if err != nil {
+		logger.Error("repairOrphanConversations: query failed", "account", accountID, "err", err)
+		return 0
+	}
+	defer rows.Close()
+	var orphans []string
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) != nil {
+			continue
+		}
+		orphans = append(orphans, id)
+	}
+	repaired := 0
+	for _, cid := range orphans {
+		if !keep[cid] && !systemPrivateConversationIDs[cid] {
+			continue
+		}
+		var lastMsg, lastAt string
+		_ = accDB.QueryRow(
+			`SELECT COALESCE(content,''), COALESCE(created_at,'') FROM messages WHERE conversation_id = ? ORDER BY id DESC LIMIT 1`,
+			cid,
+		).Scan(&lastMsg, &lastAt)
+
+		var contactType string
+		_ = accDB.QueryRow(`SELECT COALESCE(type,'') FROM contacts WHERE id = ?`, cid).Scan(&contactType)
+		convType := "private"
+		switch contactType {
+		case "group":
+			convType = "group"
+		case "official":
+			convType = "official"
+		case "friend":
+			convType = "private"
+		default:
+			if strings.HasPrefix(cid, "@@") {
+				convType = "group"
+			}
+		}
+
+		var nick, remark string
+		_ = accDB.QueryRow(`SELECT COALESCE(nickname,''), COALESCE(remark_name,'') FROM contacts WHERE id = ?`, cid).Scan(&nick, &remark)
+		displayName := strings.TrimSpace(remark)
+		if displayName == "" {
+			displayName = strings.TrimSpace(nick)
+		}
+		if displayName == "" && lastMsg != "" {
+			r := []rune(lastMsg)
+			if len(r) > 40 {
+				displayName = string(r[:40]) + "…"
+			} else {
+				displayName = lastMsg
+			}
+		}
+		if displayName == "" {
+			displayName = cid
+		}
+
+		res, err := accDB.Exec(
+			`INSERT OR IGNORE INTO conversations (id, display_name, type, unread_count, last_message, last_message_at, updated_at) VALUES (?, ?, ?, 0, ?, ?, ?)`,
+			cid, displayName, convType, lastMsg, lastAt, now,
+		)
+		if err != nil {
+			logger.Warn("repairOrphanConversations: insert failed", "account", accountID, "id", cid, "err", err)
+			continue
+		}
+		n, _ := res.RowsAffected()
+		if n > 0 {
+			repaired++
+		}
+	}
+	if repaired > 0 {
+		logger.Info("Repaired orphan conversation rows (messages existed without conversations row)", "account", accountID, "repaired", repaired)
+	}
+	return repaired
+}
+
 func (m *Manager) syncContactsAndGroups(realBot *wechat.RealBot, accountID string, accDB *sql.DB) {
 	now := time.Now().Format(time.RFC3339)
+	keepSessionIDs := make(map[string]bool)
 
 	friends, err := realBot.Friends()
 	if err != nil {
 		logger.Error("Failed to sync friends", "account", accountID, "err", err)
 	} else {
+		friendSet := make(map[string]bool, len(friends))
 		for _, f := range friends {
+			friendSet[f.UserName] = true
+			keepSessionIDs[f.UserName] = true
 			remarkName := f.RemarkName
 			if remarkName == "" {
 				remarkName = f.NickName
@@ -683,6 +1037,11 @@ func (m *Manager) syncContactsAndGroups(realBot *wechat.RealBot, accountID strin
 				_, _ = accDB.Exec(`UPDATE conversations SET is_pinned = 1 WHERE id = ?`, f.UserName)
 			}
 		}
+		nd := pruneContactsType(accDB, "friend", friendSet)
+		nc := prunePrivateConversations(accDB, friendSet)
+		if nd > 0 || nc > 0 {
+			logger.Info("Pruned stale friends / private conversations", "account", accountID, "contactsRemoved", nd, "privateConvsRemoved", nc)
+		}
 		logger.Info("Friends synced", "account", accountID, "count", len(friends))
 	}
 
@@ -690,27 +1049,10 @@ func (m *Manager) syncContactsAndGroups(realBot *wechat.RealBot, accountID strin
 	if err != nil {
 		logger.Error("Failed to sync groups", "account", accountID, "err", err)
 	} else {
+		groupSet := make(map[string]bool, len(groups))
 		for _, g := range groups {
-			// 检查是否有同名旧记录（UserName 变了），若有则迁移消息和状态后删除旧记录
-			var oldID string
-			_ = accDB.QueryRow(
-				`SELECT id FROM conversations WHERE id != ? AND display_name = ? AND type = 'group' LIMIT 1`,
-				g.UserName, g.NickName,
-			).Scan(&oldID)
-			if oldID != "" {
-				_, _ = accDB.Exec(`UPDATE messages SET conversation_id = ? WHERE conversation_id = ?`, g.UserName, oldID)
-				var isPinned, unreadCount int
-				var lastMsg, lastMsgAt, draft string
-				_ = accDB.QueryRow(
-					`SELECT is_pinned, unread_count, COALESCE(last_message,''), COALESCE(last_message_at,''), COALESCE(draft,'') FROM conversations WHERE id = ?`, oldID,
-				).Scan(&isPinned, &unreadCount, &lastMsg, &lastMsgAt, &draft)
-				_, _ = accDB.Exec(`DELETE FROM conversations WHERE id = ?`, oldID)
-				_, _ = accDB.Exec(
-					`INSERT OR IGNORE INTO conversations (id, display_name, type, unread_count, is_pinned, last_message, last_message_at, draft, updated_at) VALUES (?, ?, 'group', ?, ?, ?, ?, ?, ?)`,
-					g.UserName, g.NickName, unreadCount, isPinned, lastMsg, lastMsgAt, draft, now,
-				)
-				logger.Info("Migrated group to new UserName", "old", oldID, "new", g.UserName, "name", g.NickName)
-			}
+			groupSet[g.UserName] = true
+			keepSessionIDs[g.UserName] = true
 			_, _ = accDB.Exec(
 				`INSERT OR IGNORE INTO conversations (id, display_name, type, unread_count, updated_at) VALUES (?, ?, 'group', 0, ?)`,
 				g.UserName, g.NickName, now,
@@ -722,6 +1064,23 @@ func (m *Manager) syncContactsAndGroups(realBot *wechat.RealBot, accountID strin
 			if g.IsPin() {
 				_, _ = accDB.Exec(`UPDATE conversations SET is_pinned = 1 WHERE id = ?`, g.UserName)
 			}
+			head := ""
+			if g.User != nil {
+				head = g.HeadImgUrl
+			}
+			_, _ = accDB.Exec(
+				`INSERT OR REPLACE INTO contacts (id, username, nickname, remark_name, avatar_url, signature, sex, province, city, type, updated_at)
+				 VALUES (?, ?, ?, '', ?, '', 0, '', '', 'group', ?)`,
+				g.UserName, g.UserName, g.NickName, head, now,
+			)
+		}
+		if n := dedupeGroupsByNormalizedName(accDB, groups, now); n > 0 {
+			logger.Info("Deduped duplicate groups by normalized name", "account", accountID, "mergeOps", n)
+		}
+		ngc := pruneContactsType(accDB, "group", groupSet)
+		ngv := pruneGroupConversations(accDB, groupSet)
+		if ngc > 0 || ngv > 0 {
+			logger.Info("Pruned stale groups", "account", accountID, "contactsRemoved", ngc, "groupConvsRemoved", ngv)
 		}
 		logger.Info("Groups synced", "account", accountID, "count", len(groups))
 	}
@@ -729,13 +1088,18 @@ func (m *Manager) syncContactsAndGroups(realBot *wechat.RealBot, accountID strin
 	// Sync official accounts (公众号)
 	self := realBot.GetSelf()
 	if self == nil {
+		logger.Warn("GetSelf nil, skip official account sync", "account", accountID)
+		repairOrphanConversationsForKeptIDs(accDB, keepSessionIDs, now, accountID)
 		return
 	}
 	mps, err := self.Mps()
 	if err != nil {
 		logger.Warn("Failed to sync official accounts", "account", accountID, "err", err)
 	} else {
+		mpSet := make(map[string]bool, len(mps))
 		for _, mp := range mps {
+			mpSet[mp.UserName] = true
+			keepSessionIDs[mp.UserName] = true
 			// 查找同名旧记录（nickname 相同但 id 不同），迁移后删除，避免重复
 			rows, _ := accDB.Query(
 				`SELECT id FROM contacts WHERE id != ? AND nickname = ? AND type = 'official'`,
@@ -778,8 +1142,30 @@ func (m *Manager) syncContactsAndGroups(realBot *wechat.RealBot, accountID strin
 			)
 			_, _ = accDB.Exec(`UPDATE conversations SET type = 'official' WHERE id = ?`, mp.UserName)
 		}
+		noc := pruneContactsType(accDB, "official", mpSet)
+		noV := pruneOfficialConversations(accDB, mpSet)
+		if noc > 0 || noV > 0 {
+			logger.Info("Pruned stale official accounts", "account", accountID, "contactsRemoved", noc, "officialConvsRemoved", noV)
+		}
 		logger.Info("Official accounts synced", "account", accountID, "count", len(mps))
 	}
+	repairOrphanConversationsForKeptIDs(accDB, keepSessionIDs, now, accountID)
+}
+
+// SyncContactsFromWeChat 从微信重新拉取通讯录并清理本地多余联系人/会话（登录时会自动执行，也可手动调用）
+func (m *Manager) SyncContactsFromWeChat(accountID string) error {
+	m.mu.RLock()
+	ctx, ok := m.accounts[accountID]
+	m.mu.RUnlock()
+	if !ok || ctx == nil || ctx.RealBot == nil {
+		return fmt.Errorf("account not online or no WeChat session")
+	}
+	accDB, err := m.db.AccountDB(accountID)
+	if err != nil {
+		return err
+	}
+	m.syncContactsAndGroups(ctx.RealBot, accountID, accDB)
+	return nil
 }
 
 func (m *Manager) handleRealMessage(accountID string, accDB *sql.DB, msg *wechat.WeChatMessage, server BroadcastServer) {
@@ -816,9 +1202,22 @@ func (m *Manager) handleRealMessage(accountID string, accDB *sql.DB, msg *wechat
 	} else {
 		convType = "private"
 	}
-	displayName := msg.SenderNickname
+	// 群名优先用 GroupName；私聊优先用 SenderNickname；两者若为空则从 contacts 表补，再空就留空等 sync 写入
+	var displayName string
 	if msg.IsGroup {
-		displayName = msg.GroupName
+		displayName = strings.TrimSpace(msg.GroupName)
+	} else {
+		displayName = strings.TrimSpace(msg.SenderNickname)
+	}
+	// GroupName 为空时，从 contacts 表兜底取群昵称，避免把发送者 id 或消息内容写成群名
+	if displayName == "" || strings.Contains(displayName, "<?xml") {
+		var contactNick string
+		_ = accDB.QueryRow(`SELECT COALESCE(NULLIF(nickname,''), '') FROM contacts WHERE id = ?`, conversationID).Scan(&contactNick)
+		if strings.TrimSpace(contactNick) != "" {
+			displayName = strings.TrimSpace(contactNick)
+		} else {
+			displayName = "" // 宁可留空，等下次 contacts sync 写入真实群名
+		}
 	}
 	// 公众号消息直接标记为 official
 	if msg.IsOfficial {
@@ -1000,20 +1399,21 @@ afterInsert:
 		})
 
 		var displayName string
-		row := accDB.QueryRow(`SELECT display_name FROM conversations WHERE id = ?`, conversationID)
-		_ = row.Scan(&displayName)
-		var unreadCount int
-		row = accDB.QueryRow(`SELECT unread_count FROM conversations WHERE id = ?`, conversationID)
-		_ = row.Scan(&unreadCount)
+		var dbConvType string
+		var unreadCount, isPinned int
+		row := accDB.QueryRow(`SELECT display_name, COALESCE(type,''), unread_count, COALESCE(is_pinned,0) FROM conversations WHERE id = ?`, conversationID)
+		_ = row.Scan(&displayName, &dbConvType, &unreadCount, &isPinned)
 
 		server.BroadcastEvent("event.conversation_updated", map[string]interface{}{
 			"account_id": accountID,
 			"conversation": map[string]interface{}{
 				"id":               conversationID,
+				"type":             dbConvType,
 				"display_name":     displayName,
 				"last_message":     displayContent,
 				"last_message_at":  now,
 				"unread_count":     unreadCount,
+				"is_pinned":        isPinned != 0,
 				"last_sender_name": msg.SenderNickname,
 				"last_is_from_self": msg.IsSelf,
 			},

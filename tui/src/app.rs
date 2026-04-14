@@ -1011,7 +1011,7 @@ impl App {
         &[
             ("theme",     "<dark|light|solarized|nord>", "切换主题"),
             ("search",    "[关键词]",                     "全局搜索消息/联系人"),
-            ("contacts",  "[friend|group|official]",     "打开联系人列表"),
+            ("contacts",  "[friend|group|official|sync]", "打开联系人列表；sync 从微信重拉并清理"),
             ("info",      "",                             "查看当前会话统计"),
             ("members",   "",                             "查看群成员列表"),
             ("requests",  "",                             "好友请求列表"),
@@ -1033,6 +1033,7 @@ impl App {
             ("clear",     "",                             "清空输入"),
             ("help",      "",                             "显示帮助"),
             ("logout",    "",                             "登出当前账号"),
+            ("delete",    "",                             "删除当前会话及全部聊天记录（不可恢复）"),
         ]
     }
 
@@ -1359,17 +1360,9 @@ impl App {
     }
 
     pub fn handle_conversation_updated(&mut self, conv: Conversation) {
-        let selected_id = self
-            .conversations
-            .get(self.selected_conversation)
-            .map(|c| c.id.clone());
-
-        // 判断是否是当前正在查看的会话（焦点在消息列表或输入框均算）
-        let is_current = matches!(self.focus_pane, FocusPane::MessageList | FocusPane::InputBox)
-            && self.conversations
-                .get(self.selected_conversation)
-                .map(|c| c.id == conv.id)
-                .unwrap_or(false);
+        // 判断是否是当前正在查看的会话（含焦点在会话列表但聊天已打开的场景）
+        let is_current = self.view_mode == ViewMode::Chat
+            && self.current_conversation_id.as_deref() == Some(conv.id.as_str());
 
         if let Some(pos) = self.conversations.iter().position(|c| c.id == conv.id) {
             let existing = &mut self.conversations[pos];
@@ -1379,17 +1372,22 @@ impl App {
             } else {
                 conv.display_name.clone()
             };
-            // 保留本地的置顶/静音状态：daemon 的 conversation_updated 事件
-            // 不一定携带这两个字段，#[serde(default)] 会默认为 false，
-            // 如果直接覆盖会把用户设置的置顶/静音清掉。
-            // 只有当 daemon 明确说 true 时才接受新值，否则沿用本地状态。
-            let is_pinned = existing.is_pinned || conv.is_pinned;
+            // is_pinned：事件现从 DB 带出，以服务端为准（含手机端取消置顶）
+            let is_pinned = conv.is_pinned;
+            // is_muted：事件未必携带，沿用「任一为 true 则静音」
             let is_muted  = existing.is_muted  || conv.is_muted;
+            let conv_type = if conv.conv_type.is_empty() {
+                existing.conv_type.clone()
+            } else {
+                conv.conv_type.clone()
+            };
+            let draft = existing.draft.clone();
             *existing = conv;
             existing.display_name = name;
             existing.is_pinned = is_pinned;
             existing.is_muted  = is_muted;
-            // 当前正在查看该会话时，不累加未读数
+            existing.conv_type = conv_type;
+            existing.draft = draft;
             if is_current {
                 existing.unread_count = 0;
             }
@@ -1397,13 +1395,8 @@ impl App {
             self.conversations.push(conv);
         }
 
+        // sort_conversations 内部使用 current_conversation_id 作为锚点恢复 selected_conversation
         self.sort_conversations();
-
-        if let Some(id) = selected_id {
-            if let Some(pos) = self.conversations.iter().position(|c| c.id == id) {
-                self.selected_conversation = pos;
-            }
-        }
     }
 
     // ─── 好友面板 ─────────────────────────────────────────────────────────────
@@ -1681,7 +1674,8 @@ impl App {
             return false;
         }
         // last_message 为空且无未读消息，过滤掉（回显空消息产生的脏数据）
-        if conv.last_message.trim().is_empty() && conv.unread_count == 0 {
+        // 置顶会话始终保留，避免列表里「置顶」整块消失
+        if conv.last_message.trim().is_empty() && conv.unread_count == 0 && !conv.is_pinned {
             return false;
         }
         match self.conv_filter {
@@ -1703,14 +1697,29 @@ impl App {
     }
 
     /// 当前 selected_conversation（全局下标）在过滤视图中的位置；
-    /// 若不在过滤结果中则返回过滤结果的最后一个有效位置（确保有高亮）
+    /// 若不在过滤结果中，查找最近的过滤位置（避免跳到第一个）
     pub fn selected_conv_filtered_pos(&self) -> Option<usize> {
         let indices = self.filtered_conv_indices();
         if indices.is_empty() {
             return None;
         }
-        indices.iter().position(|&i| i == self.selected_conversation)
-            .or(Some(0))
+        if let Some(pos) = indices.iter().position(|&i| i == self.selected_conversation) {
+            return Some(pos);
+        }
+        // 优先用 current_conversation_id 查找（更可靠）
+        if let Some(ref cid) = self.current_conversation_id {
+            if let Some(global) = self.conversations.iter().position(|c| c.id == *cid) {
+                if let Some(pos) = indices.iter().position(|&i| i == global) {
+                    return Some(pos);
+                }
+            }
+        }
+        // 都找不到时，返回离 selected_conversation 最近的过滤位置
+        let sel = self.selected_conversation;
+        let closest = indices.iter().enumerate().min_by_key(|(_, &i)| {
+            (i as isize - sel as isize).unsigned_abs()
+        });
+        closest.map(|(pos, _)| pos)
     }
 
     /// 在过滤视图中向下移动（selected_conversation 保持为全局下标）
@@ -1735,6 +1744,35 @@ impl App {
         }
     }
 
+    /// 在过滤视图中跳到下一个有未读数的会话（先向下再从头循环，不含当前项）
+    /// 返回是否切换到了其它会话
+    pub fn move_conv_filtered_next_unread(&mut self) -> bool {
+        let indices = self.filtered_conv_indices();
+        if indices.is_empty() {
+            return false;
+        }
+        let cur_pos = indices
+            .iter()
+            .position(|&i| i == self.selected_conversation)
+            .unwrap_or(0);
+        let has_unread = |gi: usize| self.conversations[gi].unread_count > 0;
+        for pos in (cur_pos + 1)..indices.len() {
+            let gi = indices[pos];
+            if has_unread(gi) {
+                self.selected_conversation = gi;
+                return true;
+            }
+        }
+        for pos in 0..cur_pos {
+            let gi = indices[pos];
+            if has_unread(gi) {
+                self.selected_conversation = gi;
+                return true;
+            }
+        }
+        false
+    }
+
     /// 切换会话过滤器，并把 selected_conversation 重置到过滤结果的第一项
     pub fn set_conv_filter(&mut self, filter: u8) {
         self.conv_filter = filter;
@@ -1751,20 +1789,11 @@ impl App {
     }
 
     /// 用 contacts 里正确的 type 修正 conversations 的 type（弥补 daemon 存储 bug）
+    /// 仅按会话 id 与联系人 id 精确匹配，避免「昵称与公众号同名」把私聊误标成公众号从而在默认 Tab 里被整行过滤掉。
     pub fn fix_conv_types_from_contacts(&mut self) {
         for conv in &mut self.conversations {
-            if conv.conv_type == "private" || conv.conv_type.is_empty() {
-                // 先用 id 精确匹配
-                let contact = self.contacts.iter().find(|c| c.id == conv.id)
-                    // id 不匹配时，用 display_name 匹配 official 类型的联系人
-                    .or_else(|| {
-                        self.contacts.iter().find(|c| {
-                            c.contact_type == "official"
-                                && (c.nickname == conv.display_name
-                                    || c.remark_name == conv.display_name)
-                        })
-                    });
-                if let Some(contact) = contact {
+            if matches!(conv.conv_type.as_str(), "private" | "friend" | "") {
+                if let Some(contact) = self.contacts.iter().find(|c| c.id == conv.id) {
                     if !contact.contact_type.is_empty() && contact.contact_type != "private" {
                         conv.conv_type = contact.contact_type.clone();
                     }
@@ -1773,10 +1802,24 @@ impl App {
         }
     }
 
+    /// 确保 selected_conversation 与 current_conversation_id 同步（Chat 模式下）
+    pub fn sync_selected_to_current(&mut self) {
+        if let Some(ref cid) = self.current_conversation_id {
+            if self.conversations.get(self.selected_conversation)
+                .map(|c| c.id != *cid)
+                .unwrap_or(true)
+            {
+                if let Some(pos) = self.conversations.iter().position(|c| c.id == *cid) {
+                    self.selected_conversation = pos;
+                }
+            }
+        }
+    }
+
     pub fn sort_conversations(&mut self) {
-        let selected_id = self.conversations
-            .get(self.selected_conversation)
-            .map(|c| c.id.clone());
+        // 优先用 current_conversation_id 作为锚点（更可靠），回退到 selected_conversation
+        let anchor_id = self.current_conversation_id.clone()
+            .or_else(|| self.conversations.get(self.selected_conversation).map(|c| c.id.clone()));
 
         self.conversations.sort_by(|a, b| {
             // 置顶优先
@@ -1787,7 +1830,7 @@ impl App {
             }
         });
 
-        if let Some(id) = selected_id {
+        if let Some(id) = anchor_id {
             if let Some(pos) = self.conversations.iter().position(|c| c.id == id) {
                 self.selected_conversation = pos;
             }
